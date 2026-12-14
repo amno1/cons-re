@@ -20,8 +20,6 @@
 
 (defpackage #:cons-rg
   (:use #:cl)
-  (:import-from #:consutils.io
-   #:null-sap)
   (:import-from #:character-classes
    #:alphabetic-char-p
    #:alphanumeric-char-p

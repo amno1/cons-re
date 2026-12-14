@@ -24,6 +24,10 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
+(defmacro null-sap ()
+  "A system-area-pointer to address 0."
+  `(sb-sys:int-sap 0))
+
 (deftype ub8-vector () '(simple-array (unsigned-byte 8) (*)))
 (deftype u32-vector () '(simple-array (unsigned-byte 32) (*)))
 
