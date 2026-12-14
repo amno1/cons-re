@@ -15,7 +15,6 @@
 ;;;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-posix)
   (require :sb-simd)
   (unless (find-package :cons-rg.system)
     (defpackage :cons-rg.system
@@ -27,12 +26,11 @@
   ((type :initform "cl")))
 
 (defsystem :cons-rg
-  :description "BRE and ERE regexp engine over octets, for sed and grep"
+  :description "BRE and ERE regexp engine over octets, with a DFA, SIMD and a JIT"
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on ("sb-posix" "sb-simd" "character-classes"
-               "consutils-common" "consutils-io")
+  :depends-on ("sb-simd" "character-classes")
   :components ((:module "src"
                 :serial t
                 :components ((src "packages")
