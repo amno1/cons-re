@@ -33,7 +33,7 @@
   :version "0.1.0"
   :depends-on ("sb-posix" "sb-simd" "character-classes"
                "consutils-common" "consutils-io")
-  :components ((:module "src/regex"
+  :components ((:module "src"
                 :serial t
                 :components ((src "packages")
                              (src "base")
