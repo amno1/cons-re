@@ -76,6 +76,24 @@
       (len sb-alien:unsigned-long)
       (prot sb-alien:int)))
 
+  (defconstant +prot-read+ 1)
+  (defconstant +prot-write+ 2)
+  (defconstant +prot-exec+ 4)
+  (defconstant +map-private+ 2)
+  (defconstant +map-anonymous+ #x20)
+
+  (locally (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (sb-alien:define-alien-routine ("mmap" %mmap) sb-sys:system-area-pointer
+      (addr sb-sys:system-area-pointer)
+      (len sb-alien:unsigned-long)
+      (prot sb-alien:int)
+      (flags sb-alien:int)
+      (fd sb-alien:int)
+      (offset sb-alien:long))
+    (sb-alien:define-alien-routine ("munmap" %munmap) sb-alien:int
+      (addr sb-sys:system-area-pointer)
+      (len sb-alien:unsigned-long)))
+
   (defconstant +jit-bt-stack-bytes+ 8192
     "Maximum bytes of machine stack used for JIT backtrack frames (~341 frames).")
 
@@ -1031,19 +1049,18 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
         (let* ((code (xb-bytes xb))
                (n (length code))
                (page-size (logandc2 (+ n 4095) 4095))
-               (sap (handler-case
-                        (sb-posix:mmap (null-sap) page-size
-                                       (logior sb-posix:prot-read sb-posix:prot-write)
-                                       (logior sb-posix:map-private sb-posix:map-anon)
-                                       -1 0)
-                      (error () nil))))
-          (unless sap
+               (sap (%mmap (null-sap) page-size
+                           (logior +prot-read+ +prot-write+)
+                           (logior +map-private+ +map-anonymous+)
+                           -1 0)))
+          ;; MAP_FAILED is the address -1.
+          (when (= (sb-sys:sap-int sap) (ldb (byte 64 0) -1))
             (return-from compile-regexp-jit nil))
           (dotimes (i n)
             (setf (sb-sys:sap-ref-8 sap i) (aref code i)))
           (unless (zerop (%mprotect sap page-size
-                                    (logior sb-posix:prot-read sb-posix:prot-exec)))
-            (ignore-errors (sb-posix:munmap sap page-size))
+                                    (logior +prot-read+ +prot-exec+)))
+            (%munmap sap page-size)
             (return-from compile-regexp-jit nil))
           (setf (re-jit-sap regexp) sap
                 (re-jit-size regexp) page-size)
@@ -1052,7 +1069,7 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                   (re-jit-pf-skip regexp) pf-skip-len))
           (sb-ext:finalize regexp
                            (lambda ()
-                             (ignore-errors (sb-posix:munmap sap page-size))))
+                             (%munmap sap page-size)))
           sap)))))
 
 #-x86-64
