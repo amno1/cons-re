@@ -1,0 +1,8 @@
+# Run the tests: make test LISP=/path/to/sbcl
+LISP ?= sbcl
+
+.PHONY: test
+test:
+	cd tests && for t in test-dfa test-search test-set; do \
+		$(LISP) --script $$t.lisp || exit 1; \
+	done
