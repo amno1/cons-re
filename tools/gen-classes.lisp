@@ -1,11 +1,11 @@
 ;;; gen-classes.lisp
 ;;; Copyright (C) 2026  Arthur Miller
 
-;;; Writes src/regex/regex-tables.cl: the characters beyond ASCII that are in
+;;; Writes src/regex-tables.cl: the characters beyond ASCII that are in
 ;;; each POSIX class, as glibc's C.UTF-8 locale has them, which is what GNU
 ;;; programs use.  glibc is asked here only; the engine reads the tables.
 ;;;
-;;;   sbcl --script tools/gen-classes.lisp     from the directory common/
+;;;   sbcl --script tools/gen-classes.lisp     from the top directory
 
 (defparameter *classes*
   '("alnum" "alpha" "blank" "cntrl" "digit" "graph" "lower" "print" "punct"
@@ -13,7 +13,7 @@
   "The class names, in the order of their numbers in the engine.")
 
 (defparameter *output*
-  (merge-pathnames "../src/regex/regex-tables.cl" *load-truename*))
+  (merge-pathnames "../src/regex-tables.cl" *load-truename*))
 
 (sb-alien:define-alien-routine newlocale sb-alien:unsigned-long
   (mask sb-alien:int) (name sb-alien:c-string) (base sb-alien:unsigned-long))

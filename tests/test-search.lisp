@@ -9,7 +9,7 @@
 ;;; Run: sbcl --script test-search.lisp
 
 (require :asdf)
-(dolist (dir '("../" "../../../character-classes/"))
+(dolist (dir '("../" "../../character-classes/"))
   (push (truename (merge-pathnames
                    dir (make-pathname :name nil :type nil
                                       :defaults *load-truename*)))

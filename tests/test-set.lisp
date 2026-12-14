@@ -8,7 +8,7 @@
 ;;; Run: sbcl --script test-set.lisp
 
 (require :asdf)
-(dolist (dir '("../" "../../../character-classes/"))
+(dolist (dir '("../" "../../character-classes/"))
   (push (truename (merge-pathnames
                    dir (make-pathname :name nil :type nil
                                       :defaults *load-truename*)))
