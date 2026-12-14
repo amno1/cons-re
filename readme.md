@@ -2,29 +2,29 @@
 
 A regexp engine for Common Lisp (SBCL) that matches POSIX basic and extended
 regular expressions, with the GNU extensions, over octets. It was written for
-[grep and sed in consutils](https://github.com/amno1/consutils), and has no
+grep and sed in consutils, and has no
 dependency on them. It has nothing to do with ripgrep: `rg` is just short for
 regexp.
 
 ## Features
 
-- BRE and ERE, GNU syntax or strict POSIX, leftmost-longest or leftmost-first
-  matching, case folding, back-references and capture groups.
+- BRE and ERE, in GNU syntax or strict POSIX (`:posix`), with the longest
+  match on request (`:longest`), case folding, back-references and groups.
 - Matches bytes in memory, through a system-area-pointer or an octet vector,
   so a file can be mapped and searched without being copied.
 - UTF-8 aware, with the POSIX character classes taken from glibc's C.UTF-8.
-- Several engines behind one interface: a backtracking matcher, an NFA and a
-  lazy DFA that can tell which lines may match, and for x86-64 a JIT that
-  makes machine code from the regexp.
+- Several engines behind one interface: a matcher in Lisp, an NFA, a DFA that
+  can tell which lines may match, and a JIT that makes machine code from the
+  regexp.
 - Prefilters that look for the rarest bytes or a required string first, with
   AVX2 and AVX-512 where the CPU has them, and a set matcher (Teddy) for many
   strings at once.
 
 ## Requirements
 
-- SBCL on x86-64 with `sb-simd`. The JIT and the SIMD code are for x86-64
-  Linux; elsewhere the engine falls back to the portable matchers.
-- [character-classes](https://github.com/amno1/character-classes).
+- SBCL on x86-64 Linux, with `sb-simd`. The JIT and the SIMD code are for
+  that platform only.
+- The `character-classes` library.
 
 ## Loading
 
