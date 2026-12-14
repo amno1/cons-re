@@ -38,7 +38,7 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (define-vop (cons-rg::fpopcount-unboxed)
     (:policy :fast-safe)
-    (:translate cons-rg:fpopcount)
+    (:translate cons-rg::fpopcount)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:results (r :scs (unsigned-reg)))
@@ -48,7 +48,7 @@
 
   (define-vop (cons-rg::fpopcount-boxed)
     (:policy :fast-safe)
-    (:translate cons-rg:fpopcount)
+    (:translate cons-rg::fpopcount)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:results (r :scs (any-reg)))
@@ -59,7 +59,7 @@
 
   (define-vop (cons-rg::ftzcnt-unboxed)
     (:policy :fast-safe)
-    (:translate cons-rg:ftzcnt)
+    (:translate cons-rg::ftzcnt)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:temporary (:sc unsigned-reg) tmp)
@@ -72,7 +72,7 @@
 
   (define-vop (cons-rg::ftzcnt-boxed)
     (:policy :fast-safe)
-    (:translate cons-rg:ftzcnt)
+    (:translate cons-rg::ftzcnt)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:temporary (:sc unsigned-reg) tmp)
