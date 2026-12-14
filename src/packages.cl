@@ -20,9 +20,6 @@
 
 (defpackage #:cons-rg
   (:use #:cl)
-  (:import-from #:consutils.common
-   #:fpopcount
-   #:ftzcnt)
   (:import-from #:consutils.io
    #:null-sap)
   (:import-from #:character-classes

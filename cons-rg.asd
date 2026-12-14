@@ -36,6 +36,7 @@
   :components ((:module "src"
                 :serial t
                 :components ((src "packages")
+                             (src "popcount")
                              (src "base")
                              (src "regex-tables")
                              (src "regex")
