@@ -148,8 +148,8 @@ number of extra words of an opcode."
 (defconstant +table-classes+ 12
   "The classes numbered below this have tables.")
 
-(defun wide-class-p (code class)
-  "True if the character CODE, not ASCII, is in CLASS."
+(defun %wide-class-search (code class)
+  "True if the character CODE, not ASCII, is in CLASS, by binary search."
   (declare (type (unsigned-byte 21) code)
            (type (integer 0 11) class))
   (let* ((bounds (svref **class-bounds** class))
@@ -164,6 +164,34 @@ number of extra words of an opcode."
                    (setf low (1+ middle))
                    (setf high middle))))
     (oddp low)))
+
+(declaim (type simple-vector *class-pages*))
+(defvar *class-pages* (make-array (* +table-classes+ 256) :initial-element nil)
+  "For each class and each block of 256 codes below 65536, the bits of the
+class, or nil until the block is first asked for.  A block is made whole
+before it is stored, so threads asking at once only repeat the work.")
+
+(defun %class-page (code class)
+  "The bits of the block of 256 characters that holds CODE, for CLASS."
+  (declare (type (unsigned-byte 16) code)
+           (type (integer 0 11) class))
+  (let ((page (make-array 256 :element-type 'bit))
+        (base (logandc2 code 255)))
+    (dotimes (i 256)
+      (setf (sbit page i)
+            (if (%wide-class-search (+ base i) class) 1 0)))
+    (setf (svref *class-pages* (+ (* class 256) (ash code -8))) page)))
+
+(defun wide-class-p (code class)
+  "True if the character CODE, not ASCII, is in CLASS."
+  (declare (type (unsigned-byte 21) code)
+           (type (integer 0 11) class))
+  (if (< code 65536)
+      (let ((page (or (svref *class-pages* (+ (* class 256) (ash code -8)))
+                      (%class-page code class))))
+        (declare (type (simple-bit-vector 256) page))
+        (= 1 (sbit page (logand code 255))))
+      (%wide-class-search code class)))
 
 (declaim (inline word-code-p space-code-p))
 
