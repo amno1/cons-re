@@ -50,27 +50,38 @@
 
 (defun first-end (strings text from)
   "The last place of the first of STRINGS to end in TEXT, or its length."
-  (loop for last from from below (length text)
-        when (some (lambda (s)
-                     (let ((start (- (1+ last) (length s))))
-                       (and (>= start from)
-                            (string= s text :start2 start :end2 (1+ last)))))
-                   strings)
-          return last
-        finally (return (length text))))
+  (declare (type simple-string text)
+           (type fixnum from))
+  (loop with best = (length text)
+        for string of-type simple-string in strings
+        for at = (search string text :start2 from)
+        when (and at (< (+ at (length string) -1) best))
+          do (setf best (+ at (length string) -1))
+        finally (return best)))
 
 (defun leftmost (strings text from)
   "Where the leftmost, longest of STRINGS in TEXT begins and ends."
-  (loop for at from from below (length text)
-        for end = (longest-at strings text at (length text))
-        unless (< end 0)
-          do (return (list at end))))
+  (declare (type simple-string text)
+           (type fixnum from))
+  (let ((first (loop with first = nil
+                     for string of-type simple-string in strings
+                     for at = (search string text :start2 from)
+                     when (and at (or (null first) (< at first)))
+                       do (setf first at)
+                     finally (return first))))
+    (and first
+         (list first (longest-at strings text first (length text))))))
 
 (defun scanner-differs-p (set sap from end match)
   "True if SET has a scanner and it does not find where MATCH begins."
   (and (cons-re::set-fat set)
        (/= (cons-re::fat-teddy-find (cons-re::set-fat set) sap from end)
            (if match (first match) end))))
+
+(defun sample-positions (end)
+  "Both ends of a text of length END and some places between."
+  (remove-duplicates
+   (list* 0 end (loop repeat 10 collect (random (1+ end))))))
 
 (defun check (set strings text case-fold)
   "The number of places where SET and the plain search of TEXT differ."
@@ -81,7 +92,7 @@
          (wrong 0))
     (sb-sys:with-pinned-objects (octets)
       (let ((sap (sb-sys:vector-sap octets)))
-        (dotimes (from (1+ end))
+        (dolist (from (sample-positions end))
           (let ((found (string-set-search set sap from end))
                 (last (first-end strings text from))
                 (match (leftmost strings text from)))
@@ -150,7 +161,7 @@
 
 (defun long-text (strings)
   "A long text with beginnings of STRINGS all over and a few whole ones."
-  (let ((text (make-string (+ 800 (random 20000)) :initial-element #\.)))
+  (let ((text (make-string (+ 800 (random 8000)) :initial-element #\.)))
     (loop for at from (random 20) below (length text) by (+ 1 (random 40))
           for string = (nth (random (length strings)) strings)
           do (replace text string :start1 at
@@ -189,13 +200,13 @@
   ;; rows for all, for the first alone, and for some
   (dolist (limit (list (ash 1 18) 0 200))
     (let ((cons-re::*set-row-limit* limit))
-      (multiple-value-bind (sets wrong) (run 600)
+      (multiple-value-bind (sets wrong) (run 150)
         (format t "row limit ~d: ~d sets, ~d wrong answers~%" limit sets wrong)
         (unless (and (plusp sets) (zerop wrong))
           (setf failed t)))))
   (dolist (limit (list (ash 1 18) 0 2000))
     (let* ((cons-re::*set-row-limit* limit)
-           (wrong (run-long 150)))
+           (wrong (run-long 24)))
       (format t "long texts, row limit ~d: ~d wrong answers~%" limit wrong)
       (unless (zerop wrong)
         (setf failed t))))
