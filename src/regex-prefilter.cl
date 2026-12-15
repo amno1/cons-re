@@ -560,10 +560,50 @@ It is nil also where the prefilter of REGEXP already looks for a string."
   (delim 10 :type (unsigned-byte 8))
   (lut-wide nil :type (or null (simple-array (unsigned-byte 8) (128))))
   ;; Non-NIL for UTF-8 \w+, \W+, \s+, \S+: :word, :not-word, :space, :not-space
-  (utf8-syntax nil :type (member nil :word :not-word :space :not-space))
+  (utf8-syntax nil :type (member nil :word :not-word :space :not-space
+                                 :classes :not-classes))
+  ;; For :classes and :not-classes: the character classes of the set, which
+  ;; decide the characters above 127.
+  (class-mask 0 :type fixnum)
   (ascii-lo 0 :type (unsigned-byte 64))
   (ascii-hi 0 :type (unsigned-byte 64)))
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
+
+(defun %build-utf8-classes-run (regexp line-delim)
+  "A hybrid CHARSET-RUN for UTF-8 [[:alpha:]]+, [[:alnum:]]+ and any other
+set of classes and ASCII characters, or its negation, with no ranges and no
+groups.  Return nil if REGEXP is not such a run."
+  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (declare (type compiled-regexp regexp)
+           (type (unsigned-byte 8) line-delim))
+  (let ((ops (re-ops regexp))
+        (consts (re-consts regexp)))
+    (when (and (re-utf8 regexp)
+               (not (re-case-fold regexp))
+               (zerop (re-group-count regexp))
+               (= (length ops) 3)
+               (= (re-word-op (aref ops 2)) +re-succeed+)
+               (= (re-word-op (aref ops 0)) +re-charset+)
+               (= (re-word-op (aref ops 1)) +re-skip-charset+))
+      (let ((cs (svref consts (re-word-operand (aref ops 0)))))
+        (when (and (%charset-equivalent-p
+                    cs (svref consts (re-word-operand (aref ops 1))))
+                   (zerop (length (cs-ranges cs)))
+                   (plusp (cs-class-mask cs)))
+          (let* ((neg (cs-negated cs))
+                 (bits (logandc2 (if neg
+                                     (logxor (cs-bits cs) +all-ascii-bits+)
+                                     (cs-bits cs))
+                                 (ash 1 line-delim))))
+            (multiple-value-bind (low high) (build-nibble-luts bits)
+              (make-charset-run :kind :utf8-syntax
+                                :delim line-delim
+                                :lut-wide (widen-nibble-luts low high)
+                                :utf8-syntax (if neg :not-classes :classes)
+                                :class-mask (cs-class-mask cs)
+                                :ascii-lo (ldb (byte 64 0) bits)
+                                :ascii-hi (ldb (byte 64 64) bits)))))))))
 
 (defun %build-utf8-syntax-run (regexp line-delim)
   "Detect UTF-8 \\w+, \\W+, \\s+, \\S+ (zero groups) and build a hybrid
@@ -701,7 +741,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
   (multiple-value-bind (bits negated-p) (extract-charset-run-spec regexp)
     (if bits
         (%charset-run-from-bits bits negated-p line-delim)
-        (%build-utf8-syntax-run regexp line-delim))))
+        (or (%build-utf8-syntax-run regexp line-delim)
+            (%build-utf8-classes-run regexp line-delim)))))
 
 (defun %charset-run-from-bits (bits negated-p line-delim)
   "The CHARSET-RUN of the ASCII BITS, or of the others if NEGATED-P, or nil."

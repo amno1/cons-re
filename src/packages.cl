@@ -84,6 +84,8 @@
    #:cr-span0
    #:cr-span1
    #:cr-utf8-syntax
+   #:cr-class-mask
+   #:charset-in-classes-p
    #:cs-hi
    #:cs-lo
    #:disassemble-regexp
