@@ -135,4 +135,17 @@ from its last string, and count those it is for."
                  (loop repeat 40 collect (random-line)))))
   (format t "~d with a last string, ~d wrong, ~d lines let through for nothing~%"
           *checked* wrong *spared*)
+  ;; The longest match used to try every way to split a run among nested
+  ;; loops: this took minutes, and now it is instant.
+  (let* ((regexp (compile-regexp "(((\\w)+)*)+" :dialect :ere :longest t))
+         (text (make-array 41 :element-type '(unsigned-byte 8)
+                              :initial-element (char-code #\a))))
+    (setf (aref text 40) (char-code #\-))
+    (sb-sys:with-pinned-objects (text)
+      (let ((end (cons-re::match-in-sap regexp (sb-sys:vector-sap text) 0 0
+                                        41 41
+                                        (make-regexp-registers regexp))))
+        (format t "nested loops: the match ends at ~d, should be 40~%" end)
+        (unless (= end 40)
+          (incf wrong)))))
   (sb-ext:exit :code (if (zerop wrong) 0 1)))

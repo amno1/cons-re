@@ -157,8 +157,6 @@ be told apart by instruction and position."
   (let ((ops (re-ops regexp)))
     (declare (type u32-vector ops))
     (and (zerop (re-counter-count regexp))
-         ;; the longest match needs every way to the end
-         (not (re-posix regexp))
          (loop with pc of-type fixnum = 0
                while (< pc (length ops))
                for op = (re-word-op (aref ops pc))
