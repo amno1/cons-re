@@ -102,7 +102,8 @@
 ;;; UTF-8 backward char lookup (for \b, \<, \> at POS > BEG)
 
 (defun sap-prev-codepoint (sap pos beg utf8)
-  "Return the character code immediately preceding POS (>= BEG) in SAP."
+  "Return the character code immediately preceding POS (>= BEG) in SAP, or -1
+if what precedes it is not a UTF-8 character."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum pos beg)
            (optimize (speed 3) (safety 0)))
@@ -110,13 +111,26 @@
     (declare (type (unsigned-byte 8) b))
     (if (or (not utf8) (< b 128))
         b
-        (let ((start (max beg (- pos 4))))
-          (loop for p of-type fixnum from (1- pos) downto start
-                for x of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap p)
-                while (utf8-cont-p x)
-                finally (multiple-value-bind (cp next)
-                            (utf8-decode-sap sap p pos)
-                          (return (if (= next pos) cp b))))))))
+        (let ((from (1- pos))
+              (limit (max beg (- pos 4))))
+          (declare (type fixnum from limit))
+          (loop while (and (> from limit)
+                           (utf8-cont-p (sb-sys:sap-ref-8 sap from)))
+                do (decf from))
+          (multiple-value-bind (cp next) (utf8-decode-sap sap from pos)
+            ;; what ends here is not a character if it is not UTF-8
+            (if (and (= next pos) (> next (1+ from)))
+                cp
+                -1))))))
+
+;; A byte that is not UTF-8 is no character, but for \b, \<, \> and \B it is
+;; taken for a word constituent, as in GNU grep.
+(declaim (inline word-or-invalid-p))
+(defun word-or-invalid-p (code utf8)
+  "True if the character CODE is a word constituent, or is -1, a byte that is
+not UTF-8."
+  (declare (type fixnum code))
+  (or (< code 0) (word-code-p code utf8)))
 
 ;;; VM state & stack macros
 
@@ -309,6 +323,14 @@ be told apart by instruction and position."
                              ((resume-choice) (return t))))))
      ,@body))
 
+(declaim (inline %valid-run-end))
+(defun %valid-run-end (utf8 sap from to)
+  "TO, or where the first byte that is not UTF-8 in SAP[FROM..TO) is, when
+UTF-8 is what is read."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum from to))
+  (if utf8 (utf8-valid-end sap from to) to))
+
 (defmacro with-vm-characters (&body body)
   `(labels ((byte-at (position)
               (declare (type fixnum position))
@@ -318,7 +340,11 @@ be told apart by instruction and position."
               (let ((b (byte-at position)))
                 (if (or (not utf8) (< b 128))
                     (values b (1+ position))
-                    (utf8-decode-sap sap position stop))))
+                    ;; a byte that is not UTF-8 is no character, code -1
+                    (multiple-value-bind (code next)
+                        (utf8-decode-sap sap position stop)
+                      (declare (type fixnum code next))
+                      (values (if (= next (1+ position)) -1 code) next)))))
             (folded-byte (b)
               (declare (type (unsigned-byte 8) b))
               (if (and case-fold (< b 128))
@@ -395,6 +421,8 @@ be told apart by instruction and position."
                                               (utf8-decode-sap lit-sap li length))
                                         (multiple-value-bind (scp next-si)
                                             (decode-at si)
+                                          (when (< scp 0)
+                                            (return-from literal-end -1))
                                           (unless (= (fold-code scp t t)
                                                      (fold-code lcp t t))
                                             (return-from literal-end -1))
@@ -421,11 +449,11 @@ be told apart by instruction and position."
 
 (defmacro with-vm-conditions (&body body)
   `(labels ((word-before-p ()
-              (word-code-p (sap-prev-codepoint sap pos beg utf8) utf8))
+              (word-or-invalid-p (sap-prev-codepoint sap pos beg utf8) utf8))
             (word-here-p ()
               (multiple-value-bind (cp next) (decode-at pos)
                 (declare (ignore next))
-                (word-code-p cp utf8)))
+                (word-or-invalid-p cp utf8)))
             (line-start-p ()
               (or (= pos beg) (and multiline (newline-at-p (1- pos)))))
             (line-end-p ()
@@ -520,12 +548,15 @@ be told apart by instruction and position."
               (duplicate (take-to (group-end operand)))
               (anychar
                (when (>= pos stop) (go fail))
-               (setf pos (nth-value 1 (decode-at pos)))
+               (multiple-value-bind (cp next-pos) (decode-at pos)
+                 (when (< cp 0) (go fail))
+                 (setf pos next-pos))
                (incf pc))
               (charset
                (when (>= pos stop) (go fail))
                (let ((charset (svref consts operand)))
                  (multiple-value-bind (cp next-pos) (decode-at pos)
+                   (when (< cp 0) (go fail))
                    (let ((folded (fold-code cp case-fold utf8)))
                      (unless (vm-charset-matches charset folded cp case-fold utf8)
                        (go fail)))
@@ -534,18 +565,18 @@ be told apart by instruction and position."
               (syntaxspec
                (when (>= pos stop) (go fail))
                (multiple-value-bind (cp next-pos) (decode-at pos)
-                 (unless (syntax-match-p operand cp) (go fail))
+                 (unless (and (>= cp 0) (syntax-match-p operand cp)) (go fail))
                  (setf pos next-pos)
                  (incf pc)))
               (notsyntaxspec
                (when (>= pos stop) (go fail))
                (multiple-value-bind (cp next-pos) (decode-at pos)
-                 (when (syntax-match-p operand cp) (go fail))
+                 (when (or (< cp 0) (syntax-match-p operand cp)) (go fail))
                  (setf pos next-pos)
                  (incf pc)))
               ;; Anychar in sed pattern space consumes to STOP (delimiter already excluded).
               (skip-anychar
-               (setf pos stop)
+               (setf pos (if utf8 (utf8-valid-end sap pos stop) stop))
                (incf pc))
               ;; Vectorized skip-charset when ASCII-accelerable, else scalar UTF-8/byte loop
               (skip-charset
@@ -557,12 +588,14 @@ be told apart by instruction and position."
                       (let ((hit (simd-find-u8-sap-forward
                                   sap pos stop (cs-skip-byte charset))))
                         (declare (type fixnum hit))
-                        (setf pos (if (< hit 0) stop hit))))
+                        (setf pos (%valid-run-end utf8 sap pos
+                                                  (if (< hit 0) stop hit)))))
                      (:lut
                       (let ((hit (simd-find-ascii-lut-sap-forward
                                   sap pos stop (cs-skip-lut-wide charset))))
                         (declare (type fixnum hit))
-                        (setf pos (if (< hit 0) stop hit))))
+                        (setf pos (%valid-run-end utf8 sap pos
+                                                  (if (< hit 0) stop hit)))))
                      (:lut-or-nonascii
                       (let ((hit (simd-find-ascii-lut-or-nonascii-sap-forward
                                   sap pos stop (cs-skip-lut-wide charset))))
@@ -571,6 +604,7 @@ be told apart by instruction and position."
                      (t
                       (loop while (< pos stop)
                             do (multiple-value-bind (cp next-pos) (decode-at pos)
+                                 (when (< cp 0) (return))
                                  (let ((folded (fold-code cp case-fold utf8)))
                                    (unless (vm-charset-matches charset folded cp case-fold utf8)
                                      (return)))
@@ -597,7 +631,8 @@ be told apart by instruction and position."
                          (setf pos (if (< hit 0) stop hit))
                          (loop while (< pos stop)
                                do (multiple-value-bind (cp next-pos) (decode-at pos)
-                                    (when (syntax-match-p operand cp) (return))
+                                    (when (or (< cp 0) (syntax-match-p operand cp))
+                                      (return))
                                     (setf pos next-pos))))
                        (let ((hit (simd-find-ascii-lut-sap-forward sap pos stop lut)))
                          (declare (type fixnum hit))
@@ -711,7 +746,8 @@ Returns the exclusive match end position, or -1."
            (optimize (speed 3) (safety 0)))
   (when (and case-fold (>= code 128))
     (setf code (fold-code code t utf8)))
-  (cond ((< code 64) (logbitp code lo))
+  (cond ((< code 0) nil)
+        ((< code 64) (logbitp code lo))
         ((< code 128) (logbitp (- code 64) hi))
         (t others)))
 

@@ -141,9 +141,10 @@ back to a single raw byte."
       (t
        (values b0 (1+ pos))))))
 
-(defun utf8-valid-sap-p (sap start end)
-  "True if SAP[START..END) holds well-formed UTF-8, as a line that is not an
-encoding error."
+(defun utf8-valid-end (sap start end)
+  "Where the first byte of SAP[START..END) that is not part of a well-formed
+UTF-8 character is, or END if there is none.  START is where a character
+begins."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum start end)
            (optimize (speed 3) (safety 0)))
@@ -161,8 +162,16 @@ encoding error."
                       (declare (ignore code)
                                (type fixnum next))
                       (when (= next (1+ i))
-                        (return-from utf8-valid-sap-p nil))
+                        (return-from utf8-valid-end i))
                       (setf i next)))))
-    t))
+    end))
+
+(declaim (inline utf8-valid-sap-p))
+(defun utf8-valid-sap-p (sap start end)
+  "True if SAP[START..END) holds well-formed UTF-8, as a line that is not an
+encoding error."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum start end))
+  (= (the fixnum (utf8-valid-end sap start end)) end))
 
 ;;; base.cl ends here

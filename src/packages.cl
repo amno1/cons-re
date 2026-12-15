@@ -169,6 +169,7 @@
    #:ub8-vector
    #:utf8-cont-p
    #:utf8-decode-sap
+   #:utf8-valid-end
    #:utf8-valid-sap-p))
 
 ;;; packages.cl ends here
