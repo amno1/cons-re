@@ -129,6 +129,7 @@
    #:re-can-be-null
    #:re-case-fold
    #:re-consts
+   #:re-group-count
    #:re-jit-pf-sap
    #:re-jit-pf-skip
    #:re-jit-sap
