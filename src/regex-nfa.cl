@@ -33,8 +33,9 @@
   "The most states an automaton may have.")
 
 (defstruct (nfa (:copier nil))
-  "States by number.  KINDS holds :byte, :split, :assert or :match; ARGS the
-byte set or the assertion; NEXT and OTHER the states that follow."
+  "States by number.  KINDS holds :byte, :dispatch, :split, :assert or :match;
+ARGS the byte set, for :dispatch the state that follows each byte, or the
+assertion; NEXT and OTHER the states that follow."
   (kinds (make-array 64 :adjustable t :fill-pointer 0) :type growable-vector)
   (args (make-array 64 :adjustable t :fill-pointer 0) :type growable-vector)
   (next (make-array 64 :adjustable t :fill-pointer 0) :type growable-vector)
@@ -71,13 +72,60 @@ byte set or the assertion; NEXT and OTHER the states that follow."
   (declare (type fixnum low high))
   (%nfa-state nfa :byte (%byte-set (lambda (byte) (<= low byte high))) next))
 
+(defparameter +utf8-sequences+
+  '(((#xC2 . #xDF) (#x80 . #xBF))
+    ((#xE0 . #xE0) (#xA0 . #xBF) (#x80 . #xBF))
+    ((#xE1 . #xEC) (#x80 . #xBF) (#x80 . #xBF))
+    ((#xED . #xED) (#x80 . #x9F) (#x80 . #xBF))
+    ((#xEE . #xEF) (#x80 . #xBF) (#x80 . #xBF))
+    ((#xF0 . #xF0) (#x90 . #xBF) (#x80 . #xBF) (#x80 . #xBF))
+    ((#xF1 . #xF3) (#x80 . #xBF) (#x80 . #xBF) (#x80 . #xBF))
+    ((#xF4 . #xF4) (#x80 . #x8F) (#x80 . #xBF) (#x80 . #xBF)))
+  "The byte ranges of the well-formed UTF-8 characters that are not ASCII, in
+the order they are read forwards.")
+
+(defun %utf8-character (nfa next)
+  "States that take one UTF-8 character that is not ASCII, then NEXT.  A byte
+that is not part of one is not taken."
+  (let ((exits (loop for ranges in +utf8-sequences+
+                     collect (let ((state next))
+                               ;; made from the last byte read to the first
+                               (dolist (range (if (nfa-backward nfa)
+                                                  ranges
+                                                  (reverse ranges))
+                                              state)
+                                 (setf state (%bytes nfa (car range)
+                                                     (cdr range) state)))))))
+    (reduce (lambda (state other) (%nfa-state nfa :split nil other state))
+            exits)))
+
+(defun %utf8-dispatch (nfa next)
+  "One state that takes the first byte of a UTF-8 character that is not ASCII
+and goes on by the states that take the rest of it, then NEXT.  It keeps what
+the automaton has to hold at one state, as the bytes of each kind of character
+are told apart by the first."
+  (let* ((one (%bytes nfa #x80 #xBF next))
+         (two (%bytes nfa #x80 #xBF one))
+         (three (%bytes nfa #x80 #xBF two))
+         (table (make-array 256 :element-type 'fixnum :initial-element -1)))
+    (loop for (low high after)
+            in `((#xC2 #xDF ,one)
+                 (#xE0 #xE0 ,(%bytes nfa #xA0 #xBF one))
+                 (#xE1 #xEC ,two)
+                 (#xED #xED ,(%bytes nfa #x80 #x9F one))
+                 (#xEE #xEF ,two)
+                 (#xF0 #xF0 ,(%bytes nfa #x90 #xBF two))
+                 (#xF1 #xF3 ,three)
+                 (#xF4 #xF4 ,(%bytes nfa #x80 #x8F two)))
+          do (loop for byte from low to high
+                   do (setf (aref table byte) after)))
+    (%nfa-state nfa :dispatch table -1)))
+
 (defun %high-run (nfa next)
-  "States that take a high byte and any continuation bytes, then NEXT."
-  (let ((again (%nfa-state nfa :split nil -1 next)))
-    ;; read backwards, the first byte of a character comes last
-    (setf (aref (nfa-next nfa) again)
-          (%bytes nfa #x80 (if (nfa-backward nfa) #xFF #xBF) again))
-    (%bytes nfa #x80 #xFF again)))
+  "States that take a character that is not ASCII, then NEXT."
+  (cond ((not (nfa-utf8 nfa)) (%bytes nfa #x80 #xFF next))
+        ((nfa-backward nfa) (%utf8-character nfa next))
+        (t (%utf8-dispatch nfa next))))
 
 (defun %character (nfa ascii high next)
   "States that take the ASCII bytes satisfying ASCII, or, if HIGH, a
