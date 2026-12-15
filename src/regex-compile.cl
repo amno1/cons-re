@@ -136,11 +136,22 @@
     (loop for i from 0 below (length ranges) by 2
           thereis (<= (aref ranges i) code (aref ranges (1+ i))))))
 
+(declaim (inline charset-in-classes-p))
 (defun charset-in-classes-p (mask code &optional (utf8-p t))
-  (declare (type fixnum mask code))
-  (loop for class from 0 to 16
-        thereis (and (logbitp class mask)
-                     (char-class-p code class utf8-p))))
+  "True if CODE is in one of the classes whose bits are set in MASK."
+  (declare (type (unsigned-byte 17) mask)
+           (type fixnum code))
+  (flet ((in-class-p (class)
+           (declare (type (integer 0 16) class))
+           (if (and utf8-p (> code 127) (< class +table-classes+))
+               (wide-class-p code class)
+               (char-class-p code class utf8-p))))
+    (declare (inline in-class-p))
+    (loop with rest of-type (unsigned-byte 17) = mask
+          while (plusp rest)
+          ;; the lowest class that is left
+          thereis (in-class-p (1- (integer-length (logand rest (- rest)))))
+          do (setf rest (logand rest (1- rest))))))
 
 (defun charset-holds (charset code &optional (utf8-p t))
   "Return true if character CODE is listed in CHARSET, ignoring negation."

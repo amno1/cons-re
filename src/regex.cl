@@ -180,6 +180,8 @@ before it is stored, so threads asking at once only repeat the work.")
     (dotimes (i 256)
       (setf (sbit page i)
             (if (%wide-class-search (+ base i) class) 1 0)))
+    ;; the block is whole before another thread can see it
+    (sb-thread:barrier (:write))
     (setf (svref *class-pages* (+ (* class 256) (ash code -8))) page)))
 
 (declaim (inline wide-class-p))
