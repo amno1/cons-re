@@ -134,6 +134,8 @@
    #:re-jit-pf-skip
    #:re-jit-sap
    #:re-line-delim
+   #:re-multiline
+   #:re-pattern
    #:re-ops
    #:re-prefilter
    #:re-utf8
