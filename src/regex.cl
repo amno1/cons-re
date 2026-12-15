@@ -182,6 +182,7 @@ before it is stored, so threads asking at once only repeat the work.")
             (if (%wide-class-search (+ base i) class) 1 0)))
     (setf (svref *class-pages* (+ (* class 256) (ash code -8))) page)))
 
+(declaim (inline wide-class-p))
 (defun wide-class-p (code class)
   "True if the character CODE, not ASCII, is in CLASS."
   (declare (type (unsigned-byte 21) code)
