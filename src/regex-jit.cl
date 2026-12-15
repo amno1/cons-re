@@ -318,6 +318,40 @@ Sixteen bytes are read past R8 too, where they stay in the page."
       (setf (gethash done labels) (xb-pos xb))
       (xb-bytes* xb #x4c #x39 #xc6 #x49 #x0f #x47 #xf0)))
 
+  (defun emit-ascii-guard (xb labels)
+    "Leave the match to the interpreter if a byte above 127 is in the bytes
+from R10 to RSI, as which of them are UTF-8 is not decided here.  Eight bytes
+at a time."
+    (declare (type x64-buf xb)
+             (type hash-table labels))
+    (let ((top (gensym "AG"))
+          (tail (gensym "AGT"))
+          (done (gensym "AGD")))
+      ;; mov r11, #x8080808080808080
+      (xb-bytes* xb #x49 #xbb)
+      (xb-u64 xb #x8080808080808080)
+      (setf (gethash top labels) (xb-pos xb))
+      ;; lea rax, [r10+8] ; cmp rax, rsi ; ja tail
+      (xb-bytes* xb #x49 #x8d #x42 #x08 #x48 #x39 #xf0)
+      (xb-jcc32 xb #x87 tail)
+      ;; test [rdi+r10], r11 ; jnz :overflow
+      (xb-bytes* xb #x4e #x85 #x1c #x17)
+      (xb-jcc32 xb #x85 :overflow)
+      ;; mov r10, rax ; jmp top
+      (xb-bytes* xb #x49 #x89 #xc2)
+      (xb-jmp32 xb top)
+      (setf (gethash tail labels) (xb-pos xb))
+      ;; cmp r10, rsi ; jae done
+      (xb-bytes* xb #x49 #x39 #xf2)
+      (xb-jcc32 xb #x83 done)
+      ;; cmp byte [rdi+r10], #x7f ; ja :overflow
+      (xb-bytes* xb #x42 #x80 #x3c #x17 #x7f)
+      (xb-jcc32 xb #x87 :overflow)
+      ;; inc r10 ; jmp tail
+      (xb-bytes* xb #x49 #xff #xc2)
+      (xb-jmp32 xb tail)
+      (setf (gethash done labels) (xb-pos xb))))
+
   (defun emit-word-test (xb back utf8 labels other)
     "Jump to OTHER unless the byte at the position, or before it if BACK, is
 of a word.  Leave a character above 127 to the interpreter in UTF-8."
@@ -826,27 +860,22 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                    ((= op +re-anychar+)
                     ;; Matches any char in [pos, stop), matching regex-vm semantics.
                     (emit-check-avail xb 1 fail)
-                    (if (not utf8)
-                        (xb-bytes* xb #x48 #xff #xc6)
-                        (let ((done (gensym "UANYD"))
-                              (cont (gensym "UANYC")))
-                          ;; movzx eax, byte [rdi+rsi] ; inc rsi
-                          (xb-bytes* xb #x0f #xb6 #x04 #x37 #x48 #xff #xc6)
-                          ;; cmp al, #xc0 ; jb done (ASCII or lone continuation byte = 1 byte)
-                          (xb-bytes* xb #x3c #xc0)
-                          (xb-jcc32 xb #x82 done)
-                          ;; cont: skip UTF-8 continuation bytes (#x80..#xbf) while rsi < r8
-                          (setf (gethash cont labels) (xb-pos xb))
-                          (xb-bytes* xb #x4c #x39 #xc6)
-                          (xb-jcc32 xb #x83 done)
-                          (xb-bytes* xb #x0f #xb6 #x04 #x37 #x24 #xc0 #x3c #x80)
-                          (xb-jcc32 xb #x85 done)
-                          (xb-bytes* xb #x48 #xff #xc6)
-                          (xb-jmp32 xb cont)
-                          (setf (gethash done labels) (xb-pos xb)))))
+                    (when utf8
+                      ;; movzx eax, byte [rdi+rsi] ; cmp eax, #x7f ; ja :overflow
+                      ;; a character above 127 is left to the interpreter,
+                      ;; which tells UTF-8 from what is not
+                      (xb-bytes* xb #x0f #xb6 #x04 #x37 #x83 #xf8 #x7f)
+                      (xb-jcc32 xb #x87 :overflow))
+                    ;; inc rsi
+                    (xb-bytes* xb #x48 #xff #xc6))
                    ((= op +re-skip-anychar+)
+                    (when utf8
+                      ;; mov r10, rsi
+                      (xb-bytes* xb #x49 #x89 #xf2))
                     ;; mov rsi, r8 (consume to stop)
-                    (xb-bytes* xb #x4c #x89 #xc6))
+                    (xb-bytes* xb #x4c #x89 #xc6)
+                    (when utf8
+                      (emit-ascii-guard xb labels)))
                    ((or (= op +re-charset+) (= op +re-syntaxspec+) (= op +re-notsyntaxspec+))
                     (let ((cs (cond ((= op +re-charset+) (svref consts a))
                                     ((= op +re-syntaxspec+) (%jit-syntax-cs a nil))
@@ -857,7 +886,12 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                    ;; all but one byte, UTF-8 characters included
                    ((and (= op +re-skip-charset+)
                          (eq (cs-skip-kind (svref consts a)) :byte))
-                    (emit-skip-to-byte xb (cs-skip-byte (svref consts a)) labels))
+                    (when utf8
+                      ;; mov r10, rsi
+                      (xb-bytes* xb #x49 #x89 #xf2))
+                    (emit-skip-to-byte xb (cs-skip-byte (svref consts a)) labels)
+                    (when utf8
+                      (emit-ascii-guard xb labels)))
                    ((or (= op +re-skip-charset+) (= op +re-skip-syntax+) (= op +re-skip-notsyntax+))
                     (let ((cs (cond ((= op +re-skip-charset+) (svref consts a))
                                     ((= op +re-skip-syntax+) (%jit-syntax-cs a nil))
