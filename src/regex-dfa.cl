@@ -71,35 +71,9 @@ where the row begins, plus two."
 
 ;;; Byte classes
 
-(defun %column-keys (nfa)
-  "The distinct things by which the states of NFA tell bytes apart: byte sets,
-and for a state that goes by the byte to different states, which bytes go to
-the same one."
-  (let ((seen (make-hash-table :test 'equalp))
-        (keys '()))
-    (loop for kind across (nfa-kinds nfa)
-          for arg across (nfa-args nfa)
-          do (let ((key (case kind
-                          (:byte arg)
-                          (:dispatch
-                           (let ((targets '()))
-                             (map 'vector
-                                  (lambda (target)
-                                    (or (position target targets)
-                                        (progn (setf targets
-                                                     (append targets
-                                                             (list target)))
-                                               (1- (length targets)))))
-                                  (the (simple-array fixnum (256)) arg)))))))
-               (when (and key (not (gethash key seen)))
-                 (setf (gethash key seen) t)
-                 (push key keys))))
-    keys))
-
-(defun %same-column-p (keys one other)
-  "True if none of KEYS, from %COLUMN-KEYS, tells the bytes ONE and OTHER
-apart."
-  (declare (type list keys)
+(defun %same-column-p (nfa one other)
+  "True if no state of NFA tells the bytes ONE and OTHER apart."
+  (declare (type nfa nfa)
            (type (unsigned-byte 8) one other))
   (flet ((context (byte)
            (cond ((= byte 10) :newline)
@@ -107,19 +81,18 @@ apart."
                  ((word-code-p byte nil) :word)
                  (t :other))))
     (and (eq (context one) (context other))
-         (loop for key in keys
-               always (if (simple-bit-vector-p key)
-                          (= (sbit key one) (sbit key other))
-                          (= (aref (the simple-vector key) one)
-                             (aref (the simple-vector key) other)))))))
+         (loop for kind across (nfa-kinds nfa)
+               for arg across (nfa-args nfa)
+               always (or (not (eq kind :byte))
+                          (= (sbit (the simple-bit-vector arg) one)
+                             (sbit (the simple-bit-vector arg) other)))))))
 
 (defun %byte-classes (nfa classes)
   "Number the columns of the bytes in CLASSES.  Return how many there are."
   (declare (type (simple-array (unsigned-byte 8) (256)) classes))
-  (let ((firsts '())
-        (keys (%column-keys nfa)))
+  (let ((firsts '()))
     (dotimes (byte 256 (length firsts))
-      (let ((same (find-if (lambda (first) (%same-column-p keys byte first))
+      (let ((same (find-if (lambda (first) (%same-column-p nfa byte first))
                            firsts)))
         (cond (same (setf (aref classes byte) (aref classes same)))
               (t (setf (aref classes byte) (length firsts))
@@ -180,7 +153,7 @@ The second value is true if the match state is reached."
                (unless (gethash state seen)
                  (setf (gethash state seen) t)
                  (ecase (aref (nfa-kinds nfa) state)
-                   ((:byte :dispatch) (push state found))
+                   (:byte (push state found))
                    (:match (setf matched t))
                    (:split (push (aref (nfa-next nfa) state) states)
                            (push (aref (nfa-other nfa) state) states))
@@ -254,19 +227,6 @@ The second value is true if the match state is reached."
            (type (integer 2 #xFFFFFFFF) entry))
   (aref (dfa-rows dfa) (floor (- entry 2) (dfa-width dfa))))
 
-(declaim (inline %taken))
-(defun %taken (nfa state byte)
-  "The state that the state STATE of NFA goes to on BYTE, or -1."
-  (declare (type nfa nfa)
-           (type fixnum state)
-           (type (unsigned-byte 8) byte))
-  (let ((arg (aref (nfa-args nfa) state)))
-    (if (eq (aref (nfa-kinds nfa) state) :dispatch)
-        (aref (the (simple-array fixnum (256)) arg) byte)
-        (if (= 1 (sbit (the simple-bit-vector arg) byte))
-            (aref (nfa-next nfa) state)
-            -1))))
-
 (defun %next-entry (dfa entry byte)
   "What the state ENTRY becomes on BYTE: another entry, or +DFA-MATCH+."
   (declare (type line-dfa dfa)
@@ -282,10 +242,10 @@ The second value is true if the match state is reached."
              (if (nfa-backward nfa) (%dead-entry dfa) 2))
             (t (let ((states
                        (loop for state in takers
-                             for target of-type fixnum
-                               = (%taken nfa state byte)
-                             when (>= target 0)
-                               collect target)))
+                             when (= 1 (sbit (the simple-bit-vector
+                                                  (aref (nfa-args nfa) state))
+                                             byte))
+                               collect (aref (nfa-next nfa) state))))
                  (cond ((not (nfa-backward nfa))
                         ;; a match may begin at any byte
                         (%add-row dfa after (adjoin (dfa-start dfa) states)))
