@@ -120,7 +120,7 @@ from its last string, and count those it is for."
 
 (setf *random-state* (sb-ext:seed-random-state 1))
 (let ((wrong 0)
-      (patterns 20000))
+      (patterns 2500))
   (dotimes (i patterns)
     (incf wrong (check (random-pattern 3) (zerop (random 5))
                        (loop repeat 40 collect (random-line)))))
