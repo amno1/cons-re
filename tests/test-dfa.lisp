@@ -14,10 +14,10 @@
                                       :defaults *load-truename*)))
         asdf:*central-registry*))
 (handler-bind ((warning #'muffle-warning))
-  (asdf:load-system "cons-rg"))
+  (asdf:load-system "cons-re"))
 
 (defpackage :test-dfa
-  (:use :cl :cons-rg))
+  (:use :cl :cons-re))
 (in-package :test-dfa)
 
 (defvar *atoms*
@@ -97,7 +97,7 @@ table has SIZE entries."
     (let* ((dfa (make-line-dfa regexp size))
            (found (dfa-lines dfa lines))
            (wrong 0))
-      (incf *clears* (cons-rg::dfa-clears dfa))
+      (incf *clears* (cons-re::dfa-clears dfa))
       (when (eq found :gave-up)
         (incf *gave-up*)
         (return-from check 0))

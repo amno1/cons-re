@@ -22,7 +22,7 @@
 
 ;;; Code:
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (sb-c:defknown fpopcount ((unsigned-byte 64)) (integer 0 64)
@@ -36,9 +36,9 @@
 
 #+x86-64
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (define-vop (cons-rg::fpopcount-unboxed)
+  (define-vop (cons-re::fpopcount-unboxed)
     (:policy :fast-safe)
-    (:translate cons-rg::fpopcount)
+    (:translate cons-re::fpopcount)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:results (r :scs (unsigned-reg)))
@@ -46,9 +46,9 @@
     (:generator 2
       (inst popcnt r x)))
 
-  (define-vop (cons-rg::fpopcount-boxed)
+  (define-vop (cons-re::fpopcount-boxed)
     (:policy :fast-safe)
-    (:translate cons-rg::fpopcount)
+    (:translate cons-re::fpopcount)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:results (r :scs (any-reg)))
@@ -57,9 +57,9 @@
       (inst popcnt r x)
       (inst shl r 1)))
 
-  (define-vop (cons-rg::ftzcnt-unboxed)
+  (define-vop (cons-re::ftzcnt-unboxed)
     (:policy :fast-safe)
-    (:translate cons-rg::ftzcnt)
+    (:translate cons-re::ftzcnt)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:temporary (:sc unsigned-reg) tmp)
@@ -70,9 +70,9 @@
       (inst bsf r x)
       (inst cmov :z r tmp)))
 
-  (define-vop (cons-rg::ftzcnt-boxed)
+  (define-vop (cons-re::ftzcnt-boxed)
     (:policy :fast-safe)
-    (:translate cons-rg::ftzcnt)
+    (:translate cons-re::ftzcnt)
     (:args (x :scs (unsigned-reg)))
     (:arg-types unsigned-num)
     (:temporary (:sc unsigned-reg) tmp)
@@ -84,7 +84,7 @@
       (inst cmov :z r tmp)
       (inst shl r 1))))
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 

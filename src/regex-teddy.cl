@@ -19,7 +19,7 @@
 ;;; its first bytes, three or else two, is one that a string of the bucket has
 ;;; there.
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 

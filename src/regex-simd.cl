@@ -23,7 +23,7 @@
 
 ;;; Code:
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 

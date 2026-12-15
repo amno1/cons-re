@@ -1,4 +1,4 @@
-# cons-rg
+# cons-re
 
 A regexp engine for Common Lisp (SBCL) that matches POSIX basic and extended
 regular expressions, with the GNU extensions, over octets. It was written for
@@ -31,19 +31,19 @@ regexp.
 Put this directory and `character-classes` where ASDF finds them, and:
 
 ```lisp
-(asdf:load-system :cons-rg)
+(asdf:load-system :cons-re)
 ```
 
 ## Example
 
 ```lisp
-(let* ((re (cons-rg:compile-regexp "(b+)c" :dialect :ere))
-       (registers (cons-rg:make-regexp-registers re))
+(let* ((re (cons-re:compile-regexp "(b+)c" :dialect :ere))
+       (registers (cons-re:make-regexp-registers re))
        (text (sb-ext:string-to-octets "aabbbcc"))
        (end (length text)))
   ;; where the first match begins, and the registers: the match start and end,
   ;; then the start and end of the first group
-  (values (cons-rg:search-ub8 re text 0 end 0 end end registers)
+  (values (cons-re:search-ub8 re text 0 end 0 end end registers)
           registers))
 ;; => 2, #(2 6 2 5)
 ```

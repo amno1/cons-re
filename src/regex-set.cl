@@ -23,7 +23,7 @@
 ;;; transitions to them.  A transition is the offset of a state, with
 ;;; +SET-ACCEPT+ if a match ends there, or +SET-DEAD+.
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 

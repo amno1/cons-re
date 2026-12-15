@@ -22,7 +22,7 @@
 
 ;;; Code:
 
-(in-package :cons-rg)
+(in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 
@@ -42,7 +42,7 @@
               ;; Expanded also where a caller inlines the matcher.
               (find-symbol (concatenate 'string "+RE-"
                                         (string-upcase (string name)) "+")
-                           :cons-rg))))
+                           :cons-re))))
     `(case ,op
        ,@(loop for (key . body) in clauses
                collect (cons (if (consp key) (mapcar #'number-of key) (number-of key))

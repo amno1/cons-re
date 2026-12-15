@@ -3,7 +3,7 @@
 
 ;;; Written by tools/gen-classes.lisp from glibc; do not edit.
 
-(in-package #:cons-rg)
+(in-package #:cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 

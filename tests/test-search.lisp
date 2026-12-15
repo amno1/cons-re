@@ -15,10 +15,10 @@
                                       :defaults *load-truename*)))
         asdf:*central-registry*))
 (handler-bind ((warning #'muffle-warning))
-  (asdf:load-system "cons-rg"))
+  (asdf:load-system "cons-re"))
 
 (defpackage :test-search
-  (:use :cl :cons-rg))
+  (:use :cl :cons-re))
 (in-package :test-search)
 
 (defvar *atoms*
@@ -58,7 +58,7 @@
         ;; not within a character
         unless (and (< position end)
                     (= #x80 (logand #xC0 (sb-sys:sap-ref-8 sap position))))
-          when (>= (cons-rg::match-in-sap regexp sap position 0 end end
+          when (>= (cons-re::match-in-sap regexp sap position 0 end end
                                           registers)
                    0)
             return position))

@@ -18,7 +18,7 @@
 
 (in-package #:cl-user)
 
-(defpackage #:cons-rg
+(defpackage #:cons-re
   (:use #:cl)
   (:import-from #:character-classes
    #:alphabetic-char-p

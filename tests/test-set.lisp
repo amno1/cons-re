@@ -14,10 +14,10 @@
                                       :defaults *load-truename*)))
         asdf:*central-registry*))
 (handler-bind ((warning #'muffle-warning))
-  (asdf:load-system "cons-rg"))
+  (asdf:load-system "cons-re"))
 
 (defpackage :test-set
-  (:use :cl :cons-rg))
+  (:use :cl :cons-re))
 (in-package :test-set)
 
 (defparameter *bytes*
@@ -68,8 +68,8 @@
 
 (defun scanner-differs-p (set sap from end match)
   "True if SET has a scanner and it does not find where MATCH begins."
-  (and (cons-rg::set-fat set)
-       (/= (cons-rg::fat-teddy-find (cons-rg::set-fat set) sap from end)
+  (and (cons-re::set-fat set)
+       (/= (cons-re::fat-teddy-find (cons-re::set-fat set) sap from end)
            (if match (first match) end))))
 
 (defun check (set strings text case-fold)
@@ -188,13 +188,13 @@
 (let ((failed nil))
   ;; rows for all, for the first alone, and for some
   (dolist (limit (list (ash 1 18) 0 200))
-    (let ((cons-rg::*set-row-limit* limit))
+    (let ((cons-re::*set-row-limit* limit))
       (multiple-value-bind (sets wrong) (run 600)
         (format t "row limit ~d: ~d sets, ~d wrong answers~%" limit sets wrong)
         (unless (and (plusp sets) (zerop wrong))
           (setf failed t)))))
   (dolist (limit (list (ash 1 18) 0 2000))
-    (let* ((cons-rg::*set-row-limit* limit)
+    (let* ((cons-re::*set-row-limit* limit)
            (wrong (run-long 150)))
       (format t "long texts, row limit ~d: ~d wrong answers~%" limit wrong)
       (unless (zerop wrong)

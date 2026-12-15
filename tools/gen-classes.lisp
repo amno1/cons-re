@@ -53,7 +53,7 @@
 
 ;;; Written by tools/gen-classes.lisp from glibc; do not edit.
 
-(in-package #:cons-rg)
+(in-package #:cons-re)
 
 ;;; Each table holds the codes where its class begins and ends, in turn, so a
 ;;; character is in the class if an odd number of them are at or below it.

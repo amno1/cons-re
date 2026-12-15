@@ -1,4 +1,4 @@
-;;;; cons-rg.asd
+;;;; cons-re.asd
 ;;;; Copyright (C) 2026  Arthur Miller
 
 ;;;; This program is free software; you can redistribute it and/or modify
@@ -16,16 +16,16 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (require :sb-simd)
-  (unless (find-package :cons-rg.system)
-    (defpackage :cons-rg.system
+  (unless (find-package :cons-re.system)
+    (defpackage :cons-re.system
       (:use :common-lisp :asdf))))
 
-(in-package :cons-rg.system)
+(in-package :cons-re.system)
 
 (defclass src (cl-source-file)
   ((type :initform "cl")))
 
-(defsystem :cons-rg
+(defsystem :cons-re
   :description "BRE and ERE regexp engine over octets, with a DFA, SIMD and a JIT"
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
