@@ -141,4 +141,28 @@ back to a single raw byte."
       (t
        (values b0 (1+ pos))))))
 
+(defun utf8-valid-sap-p (sap start end)
+  "True if SAP[START..END) holds well-formed UTF-8, as a line that is not an
+encoding error."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0)))
+  (let ((i start))
+    (declare (type fixnum i))
+    (loop while (< i end)
+          do (cond ((and (<= (+ i 8) end)
+                         (not (logtest (sb-sys:sap-ref-64 sap i)
+                                       #x8080808080808080)))
+                    (incf i 8))
+                   ((< (sb-sys:sap-ref-8 sap i) 128)
+                    (incf i))
+                   (t
+                    (multiple-value-bind (code next) (utf8-decode-sap sap i end)
+                      (declare (ignore code)
+                               (type fixnum next))
+                      (when (= next (1+ i))
+                        (return-from utf8-valid-sap-p nil))
+                      (setf i next)))))
+    t))
+
 ;;; base.cl ends here
