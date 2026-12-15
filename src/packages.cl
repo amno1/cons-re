@@ -153,6 +153,8 @@
    #:simd-find-bytes2-u8-sap-forward
    #:simd-find-charset-run-end-sap
    #:simd-find-charset-run-start-sap
+   #:simd-find-utf8-run-end-sap
+   #:simd-find-utf8-run-start-sap
    #:simd-find-literal-sap-forward
    #:simd-find-pf-literal-sap-forward
    #:simd-find-nth-u8-sap-forward

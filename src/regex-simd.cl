@@ -1343,6 +1343,103 @@ one byte is searched with a single load."
 (%define-cr-scanner simd-find-charset-run-start-sap nil -1)
 (%define-cr-scanner simd-find-charset-run-end-sap t end)
 
+;;; Runs of UTF-8 characters of a syntax class, or of a set of classes
+
+(declaim (inline %utf8-run-code-p))
+(defun %utf8-run-code-p (mode class-mask code)
+  "True if the character CODE above 127 is in the set of the UTF-8 run MODE."
+  (declare (type fixnum class-mask code))
+  (ecase mode
+    (:word (word-code-p code))
+    (:not-word (not (word-code-p code)))
+    (:space (space-code-p code))
+    (:not-space (not (space-code-p code)))
+    (:classes (charset-in-classes-p class-mask code))
+    (:not-classes (not (charset-in-classes-p class-mask code)))))
+
+(defmacro %define-utf8-run-scanner (name invert-p not-found-expr)
+  "Define NAME of SAP, START, END and a CHARSET-RUN with a UTF-8 syntax: the
+first character from START that is in the set, or with INVERT-P the first
+that is not.  NOT-FOUND-EXPR is what it returns if there is none.  A byte
+that does not belong to a UTF-8 character is in no set."
+  ;; WMASK is a 64-bit integer that is boxed to be put into the form.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((width (regex-simd-width 1))
+         (wbits (if (= width 64) 64 32))
+         (wmask (ldb (byte wbits 0) -1)))
+    `(progn
+       (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
+                                  charset-run)
+                                 (values fixnum &optional))
+                       ,name))
+       (defun ,name (sap start end cr)
+         (declare (type sb-sys:system-area-pointer sap)
+                  (type fixnum start end)
+                  (type charset-run cr)
+                  (optimize (speed 3) (safety 0) (debug 0)))
+         (let ((wide (cr-lut-wide cr))
+               (mode (cr-utf8-syntax cr))
+               (class-mask (cr-class-mask cr))
+               (ascii-lo (cr-ascii-lo cr))
+               (ascii-hi (cr-ascii-hi cr))
+               (i start))
+           (declare (type (simple-array (unsigned-byte 8) (128)) wide)
+                    (type fixnum class-mask i)
+                    (type (unsigned-byte 64) ascii-lo ascii-hi)
+                    (ignorable wide))
+           (flet ((in-set-p (pos)
+                    ;; Whether the character at POS is in the set, and where
+                    ;; the next one is.
+                    (declare (type fixnum pos))
+                    (let ((b (sb-sys:sap-ref-8 sap pos)))
+                      (declare (type (unsigned-byte 8) b))
+                      (if (< b 128)
+                          (values (if (< b 64)
+                                      (logbitp b ascii-lo)
+                                      (logbitp (- b 64) ascii-hi))
+                                  (1+ pos))
+                          (multiple-value-bind (code next)
+                              (utf8-decode-sap sap pos end)
+                            (declare (type fixnum code next))
+                            (values (and (/= next (1+ pos))
+                                         (%utf8-run-code-p mode class-mask
+                                                           code))
+                                    next))))))
+             (declare (inline in-set-p))
+             (macrolet ((scalar-until (stop)
+                          `(loop while (< i ,stop)
+                                 do (multiple-value-bind (hit next) (in-set-p i)
+                                      (when ,',(if invert-p '(not hit) 'hit)
+                                        (return-from ,',name i))
+                                      (setf i next)))))
+               ,@(when (plusp width)
+                   `((when (>= (- end start) ,width)
+                       (sb-sys:with-pinned-objects (wide)
+                         (let* ((tables (sb-sys:vector-sap wide))
+                                (low (%load-8 tables 0))
+                                (high (%load-8 tables 64))
+                                (nibble (%broadcast-8 15)))
+                           (loop while (<= (+ i ,width) end)
+                                 do (let ((v (%load-8 sap i)))
+                                      (if (zerop (%nonascii-mask-8 v))
+                                          (let ((m ,(if invert-p
+                                                        `(logxor (%lut-mask v low high nibble)
+                                                                 ,wmask)
+                                                        `(%lut-mask v low high nibble))))
+                                            (declare (type (unsigned-byte ,wbits) m))
+                                            (when (plusp m)
+                                              (return-from ,name
+                                                (+ i (the (mod 64) (ftzcnt m)))))
+                                            (incf i ,width))
+                                          (let ((block-end (+ i ,width)))
+                                            (declare (type fixnum block-end))
+                                            (scalar-until block-end))))))))))
+               (scalar-until end)
+               ,not-found-expr)))))))
+
+(%define-utf8-run-scanner simd-find-utf8-run-start-sap nil -1)
+(%define-utf8-run-scanner simd-find-utf8-run-end-sap t end)
+
 ;;; Counting the lines that match, a chunk at a time
 
 (defun simd-count-eol-byte-lines-sap (sap start end byte fold delim)
