@@ -83,7 +83,7 @@
   (shallow nil :type boolean)
   ;; the length of the longest string
   (longest 1 :type set-index)
-  ;; the tree of the strings, for matching at one place
+  ;; the trie of the literal strings, for matching at one place
   (start nil :type set-vector)
   (edges nil :type set-octets)
   (ends nil :type simple-bit-vector)
@@ -137,7 +137,8 @@ none, one is a newline, or CASE-FOLD is set and one is not ASCII."
     (when (every #'char-item-p items)
       (%set-literal (mapcar #'second items) case-fold utf8))))
 
-;;; The tree, as it is made: each state has a first child and a next sibling
+;;; The trie of the literal strings, as it is made: each state has a first
+;;; child and a next sibling
 
 (defstruct (set-tree (:conc-name tree-) (:copier nil) (:predicate nil))
   (child nil :type set-vector)
