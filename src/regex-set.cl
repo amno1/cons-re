@@ -305,7 +305,7 @@ is DEPTH bytes from the root."
 ;;; The table
 
 (defstruct (set-layout (:conc-name layout-) (:copier nil) (:predicate nil))
-  "Where in the table each state goes."
+  "The position in the table of each state, and the size of the table."
   (links nil :type set-links)
   (width 1 :type (integer 1 256))
   (rows 1 :type set-index)
