@@ -121,9 +121,9 @@ or the automaton is faster for them."
 (defmacro %and-8 (a b)
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-and ,a ,b)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -136,12 +136,12 @@ or the automaton is faster for them."
   "The upper four bits of each byte of VECTOR, as the lower four."
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-and
        (avx512bw:u8.64!
         (avx512bw:u16.32-shiftr (avx512bw:u16.32! ,vector) 4))
        ,nibble)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -156,10 +156,10 @@ or the automaton is faster for them."
   "The bits of the buckets that LOW and HIGH, nibbles of bytes, are in."
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-and (avx512bw:u8.64-shuffle ,lows ,low)
                           (avx512bw:u8.64-shuffle ,highs ,high))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))

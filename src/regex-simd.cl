@@ -42,7 +42,7 @@
                   (funcall (intern "INSTRUCTION-SET-AVAILABLE-P" "SB-SIMD-INTERNALS")
                            (funcall (intern "FIND-INSTRUCTION-SET" "SB-SIMD-INTERNALS")
                                     set)))))
-      (cond ((and (find-package "SB-SIMD-AVX512BW") (has :avx512bw)) :avx512)
+      (cond ((and (member :cons-re-avx512bw *features*) (has :avx512bw)) :avx512)
             ((and (find-package "SB-SIMD-AVX2") (has :avx2)) :avx2)
             (t :scalar))))
   (unless *regex-simd-backend*
@@ -66,9 +66,9 @@
 (defmacro %load-8 (sap index)
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-sap-ref ,sap ,index)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -80,9 +80,9 @@
 (defmacro %broadcast-8 (byte)
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-broadcast ,byte)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -94,9 +94,9 @@
 (defmacro %mask-8= (a b)
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:m8.64-value (avx512bw:u8.64-mask= ,a ,b))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -109,12 +109,12 @@
   "Bitmask of lanes in V with unsigned (V - LO-V) <= SPAN-V."
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      (progn
        (when (null zero-v) nil)
        `(avx512bw:m8.64-value
          (avx512bw:u8.64-mask<= (avx512bw:u8.64- ,v ,lo-v) ,span-v)))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -127,9 +127,9 @@
 (defmacro %or-8 (a b)
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:u8.64-or ,a ,b)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -142,10 +142,10 @@
   "Bitmask of lanes in V whose byte >= 128."
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:m8.64-value
        (avx512bw:u8.64-mask>= ,v (avx512bw:u8.64-broadcast 128)))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -159,7 +159,7 @@
   (let ((v (gensym "VEC")))
     (cond
       ((simd-backend-p "avx512")
-       #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+       #+cons-re-avx512bw
        `(let ((,v ,vector))
           (avx512bw:u8.64-and
            (avx512bw:u8.64-shuffle
@@ -169,7 +169,7 @@
                    (avx512bw:u8.64!
                     (avx512bw:u16.32-shiftr (avx512bw:u16.32! ,v) 4))
                    ,nibble))))
-       #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+       #-cons-re-avx512bw
        (error "AVX-512BW not available"))
       ((simd-backend-p "avx2")
        #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -189,10 +189,10 @@
   "Bitmask of lanes in byte vector VEC that are non-zero."
   (cond
     ((simd-backend-p "avx512")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #+cons-re-avx512bw
      `(avx512bw:m8.64-value
        (avx512bw:u8.64-mask/= ,vec (avx512bw:u8.64-broadcast 0)))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+     #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
      #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -541,7 +541,8 @@ The option :reach is how far past a place the mask reads, less one vector."
                                    (m1 (%lut-nibble-and (%load-8 sap (1+ i)) lo1 hi1 nibble))
                                    (mask (%nonzero-mask-8
                                           ,(if (simd-backend-p "avx512")
-                                               '(avx512bw:u8.64-and m0 m1)
+                                               #+cons-re-avx512bw '(avx512bw:u8.64-and m0 m1)
+                                               #-cons-re-avx512bw nil
                                                '(avx2:u8.32-and m0 m1)))))
                               (declare (type (unsigned-byte 64) mask))
                               (loop while (plusp mask)
@@ -560,7 +561,8 @@ The option :reach is how far past a place the mask reads, less one vector."
                             (m1 (%lut-nibble-and (%load-8 sap (1+ tail-i)) lo1 hi1 nibble))
                             (mask (ash (%nonzero-mask-8
                                         ,(if (simd-backend-p "avx512")
-                                             '(avx512bw:u8.64-and m0 m1)
+                                             #+cons-re-avx512bw '(avx512bw:u8.64-and m0 m1)
+                                             #-cons-re-avx512bw nil
                                              '(avx2:u8.32-and m0 m1)))
                                        (- skip))))
                        (declare (type fixnum tail-i skip)
@@ -858,7 +860,7 @@ Safe when SRC and DST point to the same memory with START = DST-START."
     #.(let ((width (regex-simd-width 1)))
         (cond
           ((= width 64)
-           #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+           #+cons-re-avx512bw
            `(when (>= len 64)
               (let ((from-v (avx512bw:u8.64-broadcast from-byte))
                     (to-v (avx512bw:u8.64-broadcast to-byte)))
@@ -893,7 +895,7 @@ Safe when SRC and DST point to the same memory with START = DST-START."
                           (setf (avx512bw:u8.64-sap-ref dst (+ dst-start tail))
                                 (avx512bw:u8.64-if m to-v v)
                                 off len)))))))
-           #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+           #-cons-re-avx512bw
            nil)
           ((= width 32)
            #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -1165,7 +1167,7 @@ one byte is searched with a single load."
     (declare (type fixnum i j))
     #.(cl:cond
         ((simd-backend-p "avx512")
-         #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+         #+cons-re-avx512bw
          '(when (>= (- end start) 64)
             (let ((zlo (avx512bw:u8.64-broadcast lo))
                   (zsp (avx512bw:u8.64-broadcast span))
@@ -1177,7 +1179,7 @@ one byte is searched with a single load."
                                (avx512bw:u8.64-if m (avx512bw:u8.64+ v zdl) v)))
                        (incf i 64)
                        (incf j 64))))
-         #-#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+         #-cons-re-avx512bw
          nil)
         ((simd-backend-p "avx2")
          #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))

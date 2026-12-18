@@ -18,6 +18,14 @@
 
 (in-package #:cl-user)
 
+;; Stock SBCL has the SB-SIMD-AVX512BW package but not its mask operations,
+;; so test for a mask symbol, not for the package.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (when (and (find-package "SB-SIMD-AVX512BW")
+             (find-symbol "M8.64-VALUE" "SB-SIMD-AVX512BW")
+             (find-symbol "U8.64-MASK=" "SB-SIMD-AVX512BW"))
+    (pushnew :cons-re-avx512bw *features*)))
+
 (defpackage #:cons-re
   (:use #:cl)
   (:import-from #:character-classes
@@ -38,7 +46,7 @@
   (:local-nicknames
    #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
    (#:avx2 #:sb-simd-avx2)
-   #+#.(cl:if (cl:find-package "SB-SIMD-AVX512BW") '(and) '(or))
+   #+cons-re-avx512bw
    (#:avx512bw #:sb-simd-avx512bw))
   (:export
    #:%broadcast-8
