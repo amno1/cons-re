@@ -126,6 +126,8 @@ number of extra words of an opcode."
 
 ;;; POSIX / Unicode character classes (backed by CHARACTER-CLASSES)
 
+;; The class bit for each name: the parser turns [[:alpha:]] into 1 and the
+;; disassembler turns it back.  Neither runs while matching.
 (defparameter *char-class-names*
   '(("alnum"  . 0)
     ("alpha"  . 1)
@@ -198,6 +200,9 @@ before it is stored, so threads asking at once only repeat the work.")
 
 (declaim (inline word-code-p space-code-p))
 
+;; Not the CHARACTER-CLASSES predicates: these are inline and sit on the hot
+;; paths of the matchers, where those take a character and a repertoire.  Past
+;; ASCII they use the same tables as the other classes.
 (defun word-code-p (code &optional (utf8-p t))
   "Return true if character CODE is a word constituent (alnum or _)."
   (declare (type fixnum code))

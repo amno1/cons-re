@@ -48,6 +48,8 @@
 
 ;;; UTF-8 encoding & decoding helpers
 
+;; Not STRING-TO-OCTETS: this takes raw code points, surrogates included, and
+;; runs only when a regexp is compiled, so the list it makes costs nothing.
 (defun code-to-utf8-bytes (code &optional (utf8-p t))
   "Return a list of (UNSIGNED-BYTE 8) bytes for CODE.
 When UTF8-P is nil or CODE < 128, emits one byte (low 8 bits)."

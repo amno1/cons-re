@@ -1,10 +1,10 @@
 # cons-re
 
 A regexp engine for Common Lisp (SBCL) that matches POSIX basic and extended
-regular expressions, with the GNU extensions, over octets. It was written for
-grep and sed in consutils, and has no
-dependency on them. It has nothing to do with ripgrep: `rg` is just short for
-regexp.
+regular expressions, with the GNU extensions. It was written for the grep and sed that go with
+consutils, and has no dependency on them. This is done with heavy help by LLM,
+however the code is human reviewed, edited, transformed and again inputed into
+LLMs, reviewed again, until the human author was happy with the result.
 
 ## Features
 
@@ -23,12 +23,14 @@ regexp.
 ## Requirements
 
 - SBCL on x86-64 Linux, with `sb-simd`. The JIT and the SIMD code are for
-  that platform only.
+  that platform only. I am happy to get patches for other platforms.
+  The AVX-512 code is used only where SBCL has the mask operations (the
+  sbcl-512 fork); stock SBCL uses AVX2, or scalar code without it.
 - The `character-classes` library.
 
 ## Loading
 
-Put this directory and `character-classes` where ASDF finds them, and:
+Clone this directory and `character-classes` where ASDF can find them, and:
 
 ```lisp
 (asdf:load-system :cons-re)
