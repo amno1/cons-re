@@ -320,7 +320,8 @@ is DEPTH bytes from the root."
                     (the set-index (aref (links-start links) state)))))
 
 (defun %lay-out (links width)
-  "Where the states of LINKS go, with WIDTH byte classes, or nil if too far."
+  "The layout of the table for LINKS, whose full rows have a transition for each
+of WIDTH byte classes, or nil if the table would be too big."
   (declare (type set-links links)
            (type (integer 1 256) width))
   (let* ((count (links-count links))
