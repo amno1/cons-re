@@ -261,7 +261,8 @@ numbered anew so that the children of each state follow one another."
     (setf state (aref (links-fail links) state))))
 
 (defun %link-children (links state depth)
-  "Say where the children of STATE, which are DEPTH deep, go on."
+  "Set the failure state and the match length of each child of STATE, which
+is DEPTH bytes from the root."
   (declare (type set-links links)
            (type set-index state depth))
   (let ((fail (links-fail links))
