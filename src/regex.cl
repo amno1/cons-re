@@ -262,8 +262,17 @@ before it is stored, so threads asking at once only repeat the work.")
   (cond ((not case-fold) code)
         ((< code 128) (aref +ascii-fold-table+ code))
         (utf8-p
-         (char-code (char-downcase (code-char code))))
+         ;; Lower case letters with no upper case of their own, as GNU grep
+         ;; folds them, to the letter that has one.
+         (case code
+           (#x17F 115) (#x131 105) (#x3C2 963) (#xB5 956) (#x345 953)
+           (#x1FBE 953) (#x3D0 946) (#x3D1 952) (#x3D5 966) (#x3D6 960)
+           (#x3F0 954) (#x3F1 961) (#x3F5 949) (#x1E9B 7777)
+           (t (char-code (char-downcase (code-char code))))))
         (t code)))
+
+(defparameter +fold-twins+ '((115 . #x17F) (105 . #x131))
+  "Pairs of an ASCII letter and the non-ASCII letter that folds to it.")
 
 (defun unfold-ascii-codes (code)
   "Return all ASCII character codes that fold to CODE."

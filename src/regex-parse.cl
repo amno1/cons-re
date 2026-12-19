@@ -136,6 +136,14 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
 
 ;;; AST construction
 
+(defun make-fold-twin-charset (letter twin)
+  "A charset of the ASCII LETTER, which folds, and of TWIN, that folds to it."
+  (let ((charset (make-single-charset letter)))
+    (setf (cs-ranges charset)
+          (make-array 2 :element-type 'fixnum
+                        :initial-contents (list twin twin)))
+    charset))
+
 (declaim (inline rp-add rp-literal rp-start-alternative rp-alternative rp-group-open-p))
 (defun rp-add (parser node &optional (repeatable t))
   (push node (rp-nodes parser))
@@ -143,7 +151,13 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
         (rp-empty parser) nil))
 
 (defun rp-literal (parser code)
-  (rp-add parser (list :char code)))
+  (let* ((letter (and (rp-case-fold parser)
+                      (rp-utf8 parser)
+                      (fold-code code t t)))
+         (twin (cdr (assoc letter +fold-twins+))))
+    (if twin
+        (rp-add parser (list :set (make-fold-twin-charset letter twin)))
+        (rp-add parser (list :char code)))))
 
 (defun rp-start-alternative (parser)
   (setf (rp-nodes parser) '()
@@ -385,6 +399,15 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
                ((and (zerop lo) (= (logcount hi) 1))
                 (+ 63 (integer-length hi)))))))
 
+(defun set-add-fold-twins (set)
+  "Add to SET the non-ASCII letters that fold to an ASCII letter it has."
+  (declare (type set-builder set))
+  (when (and (sb-set-case-fold set) (sb-set-utf8 set))
+    (loop for (letter . twin) in +fold-twins+
+          for bits = (aref (sb-set-bits set) (if (< letter 64) 0 1))
+          when (logbitp (mod letter 64) bits)
+            do (push (cons twin twin) (sb-set-ranges set)))))
+
 (defun parse-bracket (parser)
   (when (rp-at-end-p parser)
     (unmatched-bracket))
@@ -394,6 +417,7 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
       (rp-skip parser))
     (loop with first-item = (rp-pos parser)
           while (parse-set-item parser set first-item))
+    (set-add-fold-twins set)
     (when (and (not negated) (single-code set))
       (return-from parse-bracket (rp-literal parser (single-code set))))
     (rp-add
