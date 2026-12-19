@@ -152,20 +152,15 @@
 
 (declaim (inline describe-fastmap))
 (defun describe-fastmap (regexp)
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set (logior (re-fastmap-lo regexp)
-                     (ash (re-fastmap-hi regexp) 64))))
+  (let ((set (make-ascii-set (re-fastmap-lo regexp) (re-fastmap-hi regexp))))
     (with-output-to-string (out)
       (loop for code below 128
-            when (logbitp code set)
+            when (ascii-set-member-p set code)
               do (if (<= 33 code 126)
                      (write-char (code-char code) out)
                      (format out "\\x~X" code))))))
 
 (defun print-fastmap (regexp stream)
-  ;; DESCRIBE-FASTMAP is inlined here.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (format stream "  first: ~A~@[ and others~]~@[, can match nothing~]~%"
           (describe-fastmap regexp)
           (re-fastmap-non-ascii regexp)
