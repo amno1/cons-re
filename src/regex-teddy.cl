@@ -27,12 +27,14 @@
   "Number of strings Fat Teddy takes.")
 
 (defconstant +fat-teddy-long+ 100
-  "Number of strings longer than two bytes, which decides whether to use the
-automaton or Fat Teddy.")
+  "A threshold count when to switch to automaton.
+
+Use automaton if there are more than +fat-teddy-lon+ strings, and none is
+shorter than three bytes")
 
 (defstruct (fat-teddy (:conc-name fat-) (:constructor %make-fat)
                       (:copier nil) (:predicate nil))
-  "The tables that find the strings.  Threads may share them."
+  "The tables used to find the strings.  Threads may share them."
   ;; for the first eight buckets and then the others, one for each byte
   (tables nil :type simple-vector)
   ;; how many first bytes are looked at
@@ -42,14 +44,14 @@ automaton or Fat Teddy.")
   (case-fold nil :type boolean))
 
 (defun %fat-tables (literals case-fold bytes)
-  "The nibble tables of the first BYTES bytes of LITERALS."
+  "The nibble tables of the first BYTES of LITERALS."
   (declare (type simple-vector literals)
            (type (integer 2 4) bytes))
   (loop for position from 0 below bytes
         collect (teddy-fill-pos-tables literals position case-fold t)))
 
 (defun %literal< (a b)
-  "True if the string A comes before B, going by their bytes."
+  "True if the string A comes before B, compared by their bytes."
   (declare (type ub8-vector a b))
   (let ((at (mismatch a b)))
     (and at
@@ -58,7 +60,8 @@ automaton or Fat Teddy.")
              (< (aref a at) (aref b at))))))
 
 (defun %fat-by-first (literals case-fold)
-  "By first byte, the LITERALS that begin with it, in either case if CASE-FOLD."
+  "A vector of the LITERALS that begin with each byte.  With CASE-FOLD, a capital
+letter gets those of its lower case."
   (let ((by-first (make-array 256 :initial-element nil)))
     (dolist (literal literals)
       (declare (type ub8-vector literal))
