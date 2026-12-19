@@ -16,7 +16,7 @@
 
 ;;; Commentary:
 
-;;; A lazy DFA that finds the next line a regexp may match.  Its states are
+;;; A lazy DFA - finds the next line a regexp may match. The states are
 ;;; made as the input reaches them, and kept in a table of a fixed size.
 ;;;
 ;;; The ideas are those of GNU's dfa.c, which scans many lines at once and

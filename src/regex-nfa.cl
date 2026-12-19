@@ -17,11 +17,10 @@
 ;;; Commentary:
 
 ;;; A nondeterministic automaton over bytes, made from the parsed regexp, for
-;;; the lazy DFA of regex-dfa.cl.
+;;; the lazy DFA in regex-dfa.cl.
 ;;;
-;;; It may accept more than the regexp does, never less: a back-reference is
-;;; any string, and a character that is not ASCII is any run of high bytes.
-;;; What it accepts is confirmed by the matching engine.
+;;; It may accept more than the regexp does, but no less. A back-reference can
+;;; be any string. Non-ASCII characters are any runs of high bytes.
 
 ;;; Code:
 
@@ -126,7 +125,6 @@ character that is not ASCII."
   "The classes digit and xdigit, which hold ASCII characters only.")
 
 (defun %set (nfa charset next)
-
   "States that take a character of CHARSET, then NEXT."
   (declare (type re-charset charset))
   (%character nfa
