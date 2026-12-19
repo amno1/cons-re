@@ -216,23 +216,31 @@ a vector and the bytes read past it, where a string of FAT is, or END."
          (bytes (floor (length names) 4))
          (reach (the (mod 128) (+ width bytes -1))))
     `(%with-fat-tables (,fat nibble ,names)
+       ;; AT is where the vector begins, and MASK has a bit for each of its
+       ;; places that may start a string.  The places before SKIP were looked
+       ;; at by the vector before, and NEXT is the first one after this vector.
        (let ((at ,start)
-             (done ,start))
-         (declare (type fixnum at done))
+             (skip ,start)
+             (next ,start)
+             (mask 0))
+         (declare (type fixnum at skip next)
+                  (type (unsigned-byte 64) mask))
          (loop
-           (let ((mask (%fat-mask ,sap at nibble ,names)))
-             (declare (type (unsigned-byte 64) mask))
-             (loop while (plusp mask)
-                   do (let ((place (+ at (the (mod 64) (ftzcnt mask)))))
-                        (when (and (>= place done)
-                                   (%fat-match-p ,fat ,sap place ,end))
-                          (return-from %fat-scan place))
-                        (setf mask (logand mask (1- mask))))))
-           (setf done (+ at ,width))
-           (when (> (+ done ,(1- bytes)) (1- ,end))
-             (return-from %fat-scan ,end))
-           ;; the last vector may go over places already looked at
-           (setf at (min done (- ,end ,reach))))))))
+           (cond ((plusp mask)
+                  ;; try the lowest place of the mask, then leave it out
+                  (let ((place (+ at (the (mod 64) (ftzcnt mask)))))
+                    (when (and (>= place skip)
+                               (%fat-match-p ,fat ,sap place ,end))
+                      (return-from %fat-scan place))
+                    (setf mask (logand mask (1- mask)))))
+                 ((> (+ next ,(1- bytes)) (1- ,end))
+                  (return-from %fat-scan ,end))
+                 (t
+                  ;; the last vector may go over places already looked at
+                  (setf skip next
+                        at (min next (- ,end ,reach))
+                        next (+ at ,width)
+                        mask (%fat-mask ,sap at nibble ,names)))))))))
 
 (defun %fat-scan (fat sap start end)
   "Where the first string of FAT in SAP[START..END) begins, or END; nil if
