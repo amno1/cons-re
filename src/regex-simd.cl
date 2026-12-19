@@ -1131,9 +1131,11 @@ one byte is searched with a single load."
                             (loop while (and (> s beg)
                                              (in-lead-cs-p (sb-sys:sap-ref-8 sap (1- s))))
                                   do (decf s))
-                            (when (and (>= (- lpos s) lead-min)
-                                       (<= low s high))
-                              (return s))
+                            ;; the last start in the run that is also in [LOW, HIGH]
+                            (let ((start (min high (- lpos lead-min))))
+                              (declare (type fixnum start))
+                              (when (and (>= start low) (>= start s))
+                                (return start)))
                             (setf lit-end lpos))
                        finally (return -1)))))))
       (:teddy
