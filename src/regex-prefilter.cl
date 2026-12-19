@@ -16,15 +16,36 @@
 
 ;;; Commentary:
 
-;; Computes the ASCII fastmap and selects the best SIMD prefilter for a
-;; compiled regexp:
+;; Searching for a regexp at every position is slow, so before a regexp is
+;; used we look at it for something that is cheap to look for, which a match
+;; has to contain or begin with.  This file makes two things from it:
 ;;
-;;   :literal    a fixed UTF-8/byte string at a constant offset from match start
-;;   :teddy      short literal alternation (2..16 branches) using u8.64-shuffle
-;;   :bol        match starts at start of line
-;;   :byte*      1..4 ASCII first bytes
-;;   :ascii-lut  up to 48 ASCII first bytes (nibble LUT)
-;;   :none       no prefilter (fall back to fastmap scan)
+;; The fastmap is the set of bytes that a match can begin with.  A position
+;; where the byte is not in the set cannot begin a match, and can be skipped
+;; without trying the regexp.  It has a bit for each ASCII byte, and one flag
+;; that says whether a character that is not ASCII may begin a match.
+;;
+;; The prefilter is a way to find the positions to try with SIMD.  Its kind
+;; says what it looks for:
+;;
+;;   :literal         a string that is a fixed number of bytes from the
+;;                    start of every match
+;;   :lead-cs-literal a run such as [a-z]+, then a string whose first byte
+;;                    is not in the run, as in [a-z]+=
+;;   :teddy           one of several strings, from 2 to 16 of them
+;;   :bol             the match is at the start of a line
+;;   :byte, :bytes2,
+;;   :bytes4          one to four bytes that a match can begin with
+;;   :ascii-lut       up to 48 bytes that a match can begin with, found
+;;                    with a table of the two halves of a byte
+;;   :none            nothing, so the fastmap is all there is
+;;
+;; We also look for a string that every match has somewhere in it, even when
+;; the prefilter is of another kind.  A text without the string has no match.
+;;
+;; The last two parts of the file describe regexps that are so simple that
+;; they need no matcher at all: one run of bytes from a set, such as [a-z]+,
+;; and a string at the end of a line, such as foo$.
 
 ;;; Code:
 
@@ -33,7 +54,7 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (defconstant +re-ascii-lut-limit+ 48
-  "The largest set of first characters for which an :ascii-lut prefilter is made.")
+  "The most first bytes for which an :ascii-lut prefilter is made.")
 
 (defconstant +re-teddy-max-literals+ 16
   "Maximum number of alternation branches handled by the :teddy prefilter.")
@@ -53,7 +74,8 @@
     (if rank (- 100 rank) 0)))
 
 (defun rarest-two (bytes)
-  "Return the indices of the two least common bytes of BYTES (list or UB8-VECTOR)."
+  "Return the indices of the two least common bytes of BYTES, a list or a byte
+vector.  A search for a string can look for these two first."
   (let ((index -1)
         (first -1)
         (first-frequency most-positive-fixnum)
@@ -81,6 +103,9 @@
   (eq (first node) :alt))
 
 (defun flatten-node (node)
+  "Return the nodes that NODE matches in sequence, as a list.  A sequence and a
+group without an alternative are opened up, so that a string that was written
+in parts, such as a(bc)d, is seen as one."
   (case (first node)
     (:seq (mapcan #'flatten-node (rest node)))
     (:group (if (alternativep (third node))
@@ -102,11 +127,15 @@
     (t nil)))
 
 (defun char-item-p (item)
+  "True if ITEM is a single character."
   (eq (first item) :char))
 
 (defun literal-prefilter (items case-fold utf8)
-  "Return (BYTES-VECTOR . BYTE-OFFSET) for the longest fixed string in ITEMS
-at a known byte offset, or NIL."
+  "Return (BYTES . OFFSET) for the longest string of two bytes or more in ITEMS
+that is OFFSET bytes from the start of every match, or nil."
+  ;; We walk along the items.  A character adds to the string we are on, and
+  ;; an item that always takes the same number of bytes adds to the offset.
+  ;; At the first item that does not, the offsets are not known any more.
   (let ((offset 0)
         (best nil)
         (best-length 1)
@@ -135,9 +164,9 @@ at a known byte offset, or NIL."
 ;;; A string that every match has
 
 (defun required-codes (items)
-  "Return the codes of the longest fixed string in ITEMS, or nil.
-
-ITEMS are the nodes that the pattern matches in sequence."
+  "Return the codes of the longest string of characters in ITEMS, or nil.
+ITEMS are the nodes that the pattern matches in sequence.  Every match has the
+string, wherever it is."
   (loop with best = '()
         while items
         do (if (char-item-p (first items))
@@ -148,7 +177,15 @@ ITEMS are the nodes that the pattern matches in sequence."
                (pop items))
         finally (return best)))
 
-;;; Teddy multi-literal prefilter for :alt
+;;; A choice between strings
+;;
+;; For a regexp such as foo|bar|baz we look for the beginning of any of the
+;; strings with Teddy, a SIMD search.  We give each string one of eight
+;; buckets, which are the bits of a byte.  Two tables, for the low half and
+;; the high half of a byte, say which buckets a byte may be in at one place in
+;; the string.  A byte of the text can begin a string if both its halves have
+;; a bucket in common.  The tables for the first byte and for the second byte
+;; of the strings are made, and used together.
 
 (defun unwrap-top-alt (ast)
   "The branches of AST if it is an :alt node, in groups or not, else nil."
@@ -162,7 +199,8 @@ ITEMS are the nodes that the pattern matches in sequence."
     (rest ast)))
 
 (defun branch-leading-literal (branch case-fold utf8)
-  "Extract the leading UB8-VECTOR literal of BRANCH if non-empty, else NIL."
+  "Return the string that BRANCH begins with, as a byte vector, or nil if it
+begins with something else."
   (let* ((items (flatten-node branch))
          (codes (loop while (and items (char-item-p (first items)))
                       collect (second (pop items)))))
@@ -173,8 +211,8 @@ ITEMS are the nodes that the pattern matches in sequence."
           vec)))))
 
 (defun teddy-fill-pos-tables (literals pos case-fold &optional runs)
-  "Build widened 128-byte nibble table for byte POS across LITERALS.  They go
-to the eight buckets in turn, or in runs of neighbours if RUNS."
+  "Make the tables of the byte at POS of each of LITERALS.  The strings go to
+the eight buckets in turn, or if RUNS, in runs of strings next to each other."
   (declare (type simple-vector literals)
            (type fixnum pos))
   (loop with count = (length literals)
@@ -199,14 +237,16 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
         finally (return (widen-nibble-luts lo hi))))
 
 (defun teddy-prefilter (ast case-fold utf8)
-  "Build a :teddy prefilter for literal alternations when applicable, else NIL."
+  "Return a :teddy prefilter if AST is a choice between 2 to 16 strings, else
+nil.  Every branch has to begin with a string."
   (let ((branches (unwrap-top-alt ast)))
     (declare (type list branches))
     (when (and branches (<= 2 (length branches) +re-teddy-max-literals+))
       (let ((lits (mapcar (lambda (b) (branch-leading-literal b case-fold utf8))
                           branches)))
         (when (and (every #'identity lits)
-                   ;; Case-folded non-ASCII literals fall back to normal matching.
+                   ;; Ignoring case, a string with a character that is not
+                   ;; ASCII is left to the matcher.
                    (or (not case-fold)
                        (every (lambda (v)
                                 (every (lambda (b) (< b 128))
@@ -228,12 +268,20 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                                :teddy-min-len min-len
                                :case-fold case-fold)))))))
 
-;;; First-character fastmap analysis (static, zero syntax-table dependency)
+;;; The bytes a match can begin with
+;;
+;; FIRST-SET looks at a node of the regexp and returns three values.  The
+;; first is the set of ASCII bytes that a match of the node can begin with,
+;; as an integer with a bit for each of them.  The second is true if a
+;; character that is not ASCII may begin a match.  The third is true if the
+;; node may match without reading anything, in which case the node after it
+;; can begin the match too.
 
 (defconstant +all-ascii-bits+ (1- (ash 1 128)))
 
 (declaim (inline code-bits))
 (defun code-bits (codes)
+  "Return the integer that has a bit set for each of the ASCII CODES."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((set 0))
@@ -241,6 +289,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
       (setf set (logior set (ash 1 code))))))
 
 (defun charset-matches-ascii-p (charset code case-fold utf8)
+  "True if CHARSET holds the ASCII character CODE, not looking at negation."
   (let ((folded (fold-code code case-fold utf8))
         (mask (cs-class-mask charset)))
     (or (charset-ascii-bit-p charset folded)
@@ -259,6 +308,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                 first-set))
 
 (defun charset-first-set (charset case-fold utf8)
+  "Return the values of FIRST-SET for a set of characters."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (loop with set = 0
@@ -275,6 +325,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                                 nil))))
 
 (defun char-first-set (code case-fold utf8)
+  "Return the values of FIRST-SET for the character CODE."
   (declare (type fixnum code))
   (let ((folded (fold-code code case-fold utf8)))
     (cond (case-fold
@@ -288,6 +339,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
            (values (code-bits (list folded)) nil nil)))))
 
 (defun syntax-first-set (class negated utf8)
+  "Return the values of FIRST-SET for a syntax class, such as \\w, or for what
+is not in it if NEGATED."
   (declare (type fixnum class))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -301,6 +354,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
         finally (return (values set (or utf8 negated) nil))))
 
 (defun seq-first-set (nodes case-fold utf8)
+  "Return the values of FIRST-SET for NODES in sequence.  The first node
+counts, and so does each one after a node that may read nothing."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((set 0)
@@ -314,6 +369,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
           (return (values set others nil)))))))
 
 (defun alt-first-set (nodes case-fold utf8)
+  "Return the values of FIRST-SET for a choice between NODES.  A match can
+begin as any of them does."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((set 0)
@@ -327,6 +384,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
               nullable (or nullable node-null))))))
 
 (defun first-set (node case-fold utf8)
+  "Return the set of bytes that a match of NODE can begin with, whether it may
+begin with a character that is not ASCII, and whether it may be empty."
   (declare (type cons node))
   (ecase (first node)
     (:char (char-first-set (second node) case-fold utf8))
@@ -339,6 +398,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
     (:group (first-set (third node) case-fold utf8))
     (:seq (seq-first-set (rest node) case-fold utf8))
     (:alt (alt-first-set (rest node) case-fold utf8))
+    ;; Repeating changes nothing about what a match begins with, but a node
+    ;; that may be repeated no times may be empty.
     (:repeat
      (multiple-value-bind (set others nullable)
          (first-set (second node) case-fold utf8)
@@ -348,11 +409,14 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
 
 (declaim (inline starts-line-p))
 (defun starts-line-p (items)
+  "True if ITEMS begin with ^."
   (let ((item (first items)))
     (and (eq (first item) :assert)
          (eq (second item) :bol))))
 
 (defun literal-kind-prefilter (literal case-fold)
+  "Return a :literal prefilter for LITERAL, which is (BYTES . OFFSET), or nil.
+Two of its bytes that are rare in text are kept, to be checked first."
   (destructuring-bind (bytes . offset) literal
     (declare (type ub8-vector bytes))
     ;; If case-fold is enabled on non-ASCII literal, let fastmap/VM handle it.
@@ -367,6 +431,10 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                          :case-fold case-fold))))
 
 (defun set-prefilter (set others case-fold)
+  "Return the prefilter for the bytes in SET, an integer with a bit for each
+ASCII byte that a match can begin with.  OTHERS is true if a character that is
+not ASCII can too, and then there is none.  Up to four bytes are looked for
+one by one, and up to +RE-ASCII-LUT-LIMIT+ with a table."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (flet ((made (&rest arguments)
@@ -388,6 +456,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
              (made :kind :none))))))
 
 (defun %charset-equivalent-p (a b)
+  "True if the sets A and B hold the same characters."
   (declare (type re-charset a b))
   (or (eq a b)
       (and (= (cs-lo a) (cs-lo b))
@@ -397,7 +466,8 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
            (equalp (cs-ranges a) (cs-ranges b)))))
 
 (defun %ascii-only-charset-p (cs utf8)
-  "True if CS's membership is fully captured by its 128-bit ASCII mask."
+  "True if the 128 bits of CS say all there is to say about it: it has no
+ranges, and no class that has characters that are not ASCII."
   (declare (type re-charset cs))
   (and (zerop (length (cs-ranges cs)))
        (or (not utf8)
@@ -421,6 +491,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                                    case-fold))))))
 
 (defun %fold-ascii-bits (bits case-fold)
+  "Return BITS, with the other case of each letter in it too if CASE-FOLD."
   (declare (type (unsigned-byte 128) bits))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -433,8 +504,14 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
               (setf out (logior out (ash 1 twin)))))))))
 
 (defun lead-cs-literal-prefilter (items case-fold utf8 delim)
-  "Detect top-level [cs]+ followed immediately by a literal whose first byte is
-disjoint from CS (e.g. [a-z]+=[0-9]+). Returns a :lead-cs-literal prefilter or NIL."
+  "Return a :lead-cs-literal prefilter if ITEMS are a run of one set, a
+string, and then more, where the string does not begin with a byte of the
+set, as in [a-z]+=[0-9]+.  Else return nil."
+  ;; A match has the string, and before it a run of the set that is at least
+  ;; LEAD-MIN long.  So we look for the string, and see how far the run goes
+  ;; back from it.  That is cheaper than looking for the run, which most
+  ;; text has a lot of.  The set must not take the line delimiter, so that the
+  ;; run stays in one line.
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((cs nil)
@@ -491,6 +568,11 @@ disjoint from CS (e.g. [a-z]+=[0-9]+). Returns a :lead-cs-literal prefilter or N
                                    :case-fold case-fold)))))))))
 
 (defun make-prefilter (regexp set others nullable)
+  "Return the prefilter of REGEXP.  SET, OTHERS and NULLABLE are what FIRST-SET
+says about it.  We choose the first of these that can be made, which is the
+one that rules out the most: a string, a run and a string, the start of a
+line, a choice between strings, and last the first bytes.  A regexp that may
+match the empty string can have no prefilter, as every position is a match."
   (let* ((case-fold (re-case-fold regexp))
          (utf8 (re-utf8 regexp))
          (delim (re-line-delim regexp))
@@ -515,6 +597,8 @@ disjoint from CS (e.g. [a-z]+=[0-9]+). Returns a :lead-cs-literal prefilter or N
 
 (declaim (inline set-fastmap))
 (defun set-fastmap (regexp set others nullable)
+  "Keep what FIRST-SET says about REGEXP in its slots, with the set as two
+64 bit halves."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (setf (re-fastmap-lo regexp) (ldb (byte 64 0) set)
@@ -537,7 +621,8 @@ It is nil also where the prefilter of REGEXP already looks for a string."
             case-fold)))))
 
 (defun analyze-regexp (regexp)
-  "Compute the fastmap and SIMD prefilter for REGEXP."
+  "Work out the fastmap, the prefilter and the required string of REGEXP, and
+keep them in it.  Return REGEXP."
   ;; SET-FASTMAP is inlined here and splits a 128-bit integer.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (multiple-value-bind (set others nullable)
@@ -547,7 +632,24 @@ It is nil also where the prefilter of REGEXP already looks for a string."
           (re-required regexp) (required-prefilter regexp))
     regexp))
 
-;;; Direct ASCII [charset]+ run descriptor (VM bypass)
+;;; A regexp that is one run of a set
+;;
+;; Some regexps, such as [a-z]+, \w+ and [^,]+, match a run of bytes of one
+;; set and nothing else.  For those no matcher is needed.  A match is found by
+;; looking for the first byte of the set, and then for the first byte after it
+;; that is not.  A CHARSET-RUN says how to do that with SIMD.  Its KIND
+;; chooses the cheapest way for the set:
+;;
+;;   :range       the set is one range of ASCII bytes, such as [0-9]
+;;   :range2      two ranges, such as [a-zA-Z]
+;;   :pos-lut     any other set, with a table of the two halves of a byte
+;;   :neg-bytes2  a set with a ^ where the run stops at one or two bytes
+;;   :neg-range   a set with a ^ where the run stops at one range of bytes
+;;   :neg-lut     any other set with a ^
+;;   :utf8-syntax a run of letters, or of \w, \W, \s or \S, where characters
+;;                that are not ASCII are decided one by one
+;;
+;; A run never goes over the line delimiter, so that a match stays in one line.
 
 ;; The 64-bit slots are boxed when read through their accessors.
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -573,9 +675,10 @@ It is nil also where the prefilter of REGEXP already looks for a string."
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
 
 (defun %build-utf8-classes-run (regexp line-delim)
-  "A hybrid CHARSET-RUN for UTF-8 [[:alpha:]]+, [[:alnum:]]+ and any other
-set of classes and ASCII characters, or its negation, with no ranges and no
-groups.  Return nil if REGEXP is not such a run."
+  "Return a CHARSET-RUN for UTF-8 [[:alpha:]]+, [[:alnum:]]+ and any other set
+of classes and ASCII characters, or its negation, with no ranges and no
+groups.  Return nil if REGEXP is not such a run.  ASCII bytes are decided
+with a table, and other characters one by one, by their class."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
@@ -609,8 +712,9 @@ groups.  Return nil if REGEXP is not such a run."
                                 :ascii-hi (ldb (byte 64 64) bits)))))))))
 
 (defun %build-utf8-syntax-run (regexp line-delim)
-  "Detect UTF-8 \\w+, \\W+, \\s+, \\S+ (zero groups) and build a hybrid
-AVX-512 ASCII + UTF-8 codepoint CHARSET-RUN descriptor."
+  "Return a CHARSET-RUN for UTF-8 \\w+, \\W+, \\s+ and \\S+ with no groups, or
+nil if REGEXP is not one of those.  ASCII bytes are decided with a table, and
+other characters one by one."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
@@ -652,8 +756,10 @@ AVX-512 ASCII + UTF-8 codepoint CHARSET-RUN descriptor."
                                 :ascii-hi (ldb (byte 64 64) bits)))))))))
 
 (defun extract-charset-run-spec (regexp)
-  "If REGEXP is a pure ASCII-classifiable [charset]+ run with 0 capture groups,
-return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
+  "If REGEXP is a run of ASCII characters of one set with no groups, return the
+bits of the set and whether it is negated.  Else return nil.  The set may be
+[cs]+, [cs][cs]*, a single byte repeated such as a+, or \\w+, \\W+, \\s+ or
+\\S+ when bytes are not read as UTF-8."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp))
@@ -709,7 +815,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
          (values nil nil))))))
 
 (defun %single-ascii-range (bits)
-  "If BITS is a single non-empty contiguous range [LO..HI], return (VALUES LO SPAN)."
+  "If BITS is one range of bytes with none left out, return where it begins
+and how many bytes after the first it has."
   (declare (type (unsigned-byte 128) bits))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -721,7 +828,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
         (values lo span)))))
 
 (defun %two-ascii-ranges (bits)
-  "If BITS is two disjoint contiguous ASCII ranges, return (VALUES LO0 SPAN0 LO1 SPAN1)."
+  "If BITS is two ranges of bytes, return where each begins and how many bytes
+after the first it has."
   (declare (type (unsigned-byte 128) bits))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -738,7 +846,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
           (values lo0 span0 lo1 span1))))))
 
 (defun build-charset-run (regexp line-delim)
-  "Return a CHARSET-RUN descriptor for REGEXP under LINE-DELIM, or NIL."
+  "Return a CHARSET-RUN for REGEXP if it is one run of a set, else nil.  A run
+does not go over the line delimiter LINE-DELIM."
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) line-delim))
   (multiple-value-bind (bits negated-p) (extract-charset-run-spec regexp)
@@ -748,7 +857,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
             (%build-utf8-classes-run regexp line-delim)))))
 
 (defun %charset-run-from-bits (bits negated-p line-delim)
-  "The CHARSET-RUN of the ASCII BITS, or of the others if NEGATED-P, or nil."
+  "Return the CHARSET-RUN of the ASCII BITS, or of the bytes that are not in
+them if NEGATED-P, or nil if the run would be empty."
   (declare (type (unsigned-byte 128) bits))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -796,6 +906,8 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
                               :lut-wide (widen-nibble-luts low high)))))))
 
 (defun %build-syntax-stop-lut (pred)
+  "Return a table of the ASCII bytes for which PRED is false, which are the
+ones that end a run of \\w, \\s and the like."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((stop-bits 0))
@@ -811,7 +923,13 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
         *space-stop-lut-wide*    (%build-syntax-stop-lut #'space-code-p)
         *notspace-stop-lut-wide* (%build-syntax-stop-lut (lambda (c u) (not (space-code-p c u))))))
 
-;;; Direct EOL-anchored [cs]*<lit>$ / <lit>$ descriptor (VM/JIT bypass)
+;;; A regexp that is a string at the end of a line
+;;
+;; A regexp such as foo$, [a-z]*foo$ or [a-z]+$ needs no matcher either.  An
+;; EOL-SUFFIX holds the string LIT, and the set of bytes that may come before
+;; it, if any, as two 64 bit halves.  A line matches if it ends in the
+;; string, and, when there is a set, the bytes before the string are of it, at
+;; least MIN-PREFIX of them.
 
 ;; The 64-bit slots are boxed when read through their accessors.
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -826,7 +944,9 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
 
 (defun %extract-eol-prefix-bits (node case-fold utf8 delim)
-  "Return ASCII 128-bit mask for positive ASCII-only prefix item NODE, or NIL."
+  "Return the bits of the ASCII bytes that the node NODE takes, or nil if it
+may take others, or the line delimiter DELIM.  NODE is a character, a set that
+is not negated, or in the C locale a syntax class."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((raw-bits
@@ -852,8 +972,9 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
           folded)))))
 
 (defun build-eol-suffix (regexp line-delim)
-  "Recognize 0-group single-line EOL-anchored patterns: $, <lit>$, [cs]*<lit>$,
-[cs]+<lit>$, [cs][cs]*<lit>$, [cs]+$, [cs]*$. Returns EOL-SUFFIX or NIL."
+  "Return an EOL-SUFFIX for REGEXP if it is $, a string and $, or a run of a
+set before them, as in [cs]*lit$, [cs]+$ or [cs][cs]*lit$, and has no groups.
+Else return nil."
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
