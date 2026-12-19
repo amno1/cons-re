@@ -829,53 +829,73 @@ does not go over the line delimiter LINE-DELIM."
         (or (%build-utf8-syntax-run regexp line-delim)
             (%build-utf8-classes-run regexp line-delim)))))
 
+(defun %lut-run (kind set line-delim)
+  "Return a CHARSET-RUN of KIND that tells the bytes of the ASCII-SET SET with
+a table."
+  (declare (type ascii-set set)
+           (type (unsigned-byte 8) line-delim))
+  (multiple-value-bind (low high) (build-nibble-luts set)
+    (make-charset-run :kind kind
+                      :delim line-delim
+                      :lut-wide (widen-nibble-luts low high))))
+
+(defun %positive-run (bits line-delim)
+  "Return the CHARSET-RUN of the ASCII bytes BITS, or nil if there are none
+other than LINE-DELIM.  It is one range or two if the set is that, else a
+table."
+  (declare (type ascii-set bits)
+           (type (unsigned-byte 8) line-delim))
+  (let ((match-bits (ascii-set-without bits line-delim)))
+    (unless (ascii-set-empty-p match-bits)
+      (or (multiple-value-bind (lo0 span0) (%single-ascii-range match-bits)
+            (and lo0
+                 (make-charset-run :kind :range :lo0 lo0 :span0 span0
+                                   :delim line-delim)))
+          (multiple-value-bind (lo0 span0 lo1 span1)
+              (%two-ascii-ranges match-bits)
+            (and lo0
+                 (make-charset-run :kind :range2
+                                   :lo0 lo0 :span0 span0 :lo1 lo1 :span1 span1
+                                   :delim line-delim)))
+          (%lut-run :pos-lut match-bits line-delim)))))
+
+(defun %stop-bytes (bits line-delim)
+  "Return the bytes of BITS and LINE-DELIM, least first."
+  (declare (type ascii-set bits)
+           (type (unsigned-byte 8) line-delim))
+  (sort (adjoin line-delim
+                (loop for code below 128
+                      when (ascii-set-member-p bits code)
+                        collect code))
+        #'<))
+
+(defun %negated-run (bits line-delim)
+  "Return the CHARSET-RUN of the bytes that are not in the ASCII bytes BITS.
+A run stops at a byte of BITS, and at LINE-DELIM.  It is two bytes to stop at
+if there are no more, or one range, else a table."
+  (declare (type ascii-set bits)
+           (type (unsigned-byte 8) line-delim))
+  (let ((stops (%stop-bytes bits line-delim)))
+    (or (and (<= (length stops) 2)
+             (make-charset-run :kind :neg-bytes2
+                               :b0 (first stops)
+                               :b1 (or (second stops) (first stops))
+                               :delim line-delim))
+        (multiple-value-bind (lo0 span0)
+            (%single-ascii-range (ascii-set-without bits line-delim))
+          (and lo0
+               (make-charset-run :kind :neg-range :lo0 lo0 :span0 span0
+                                 :delim line-delim)))
+        (%lut-run :neg-lut (ascii-set-with bits line-delim) line-delim))))
+
 (defun %charset-run-from-bits (bits negated-p line-delim)
   "Return the CHARSET-RUN of the ASCII BITS, or of the bytes that are not in
 them if NEGATED-P, or nil if the run would be empty."
   (declare (type ascii-set bits)
            (type (unsigned-byte 8) line-delim))
-  (progn
-    (if (not negated-p)
-        (let ((match-bits (ascii-set-without bits line-delim)))
-          (when (ascii-set-empty-p match-bits)
-            (return-from %charset-run-from-bits nil))
-          (multiple-value-bind (lo0 span0) (%single-ascii-range match-bits)
-            (when lo0
-              (return-from %charset-run-from-bits
-                (make-charset-run :kind :range :lo0 lo0 :span0 span0
-                                  :delim line-delim))))
-          (multiple-value-bind (lo0 span0 lo1 span1) (%two-ascii-ranges match-bits)
-            (when lo0
-              (return-from %charset-run-from-bits
-                (make-charset-run :kind :range2
-                                  :lo0 lo0 :span0 span0 :lo1 lo1 :span1 span1
-                                  :delim line-delim))))
-          (multiple-value-bind (low high) (build-nibble-luts match-bits)
-            (make-charset-run :kind :pos-lut
-                              :delim line-delim
-                              :lut-wide (widen-nibble-luts low high))))
-        ;; Negated ASCII-only set: stop bytes are BITS U {LINE-DELIM}.
-        (let* ((stops (sort (adjoin line-delim
-                                    (loop for code below 128
-                                          when (ascii-set-member-p bits code)
-                                            collect code))
-                            #'<))
-               (stop-bits (ascii-set-with bits line-delim)))
-          (when (<= (length stops) 2)
-            (let ((b0 (first stops))
-                  (b1 (or (second stops) (first stops))))
-              (return-from %charset-run-from-bits
-                (make-charset-run :kind :neg-bytes2 :b0 b0 :b1 b1 :delim line-delim))))
-          (let ((other-bits (ascii-set-without bits line-delim)))
-            (multiple-value-bind (lo0 span0) (%single-ascii-range other-bits)
-              (when lo0
-                (return-from %charset-run-from-bits
-                  (make-charset-run :kind :neg-range
-                                    :lo0 lo0 :span0 span0 :delim line-delim)))))
-          (multiple-value-bind (low high) (build-nibble-luts stop-bits)
-            (make-charset-run :kind :neg-lut
-                              :delim line-delim
-                              :lut-wide (widen-nibble-luts low high)))))))
+  (if negated-p
+      (%negated-run bits line-delim)
+      (%positive-run bits line-delim)))
 
 (defun %build-syntax-stop-lut (pred)
   "Return a table of the ASCII bytes for which PRED is false, which are the
