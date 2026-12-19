@@ -491,119 +491,153 @@ UTF-8 is a character of its own, with the code -1."
      (declare (inline byte-at decode-at folded-byte syntax-match-p newline-at-p))
      ,@body))
 
+;; WITH-VM-STRINGS is made from the functions below.  The ones that end in
+;; -CLAUSE make a clause of the COND of LITERAL-END, for one way to compare,
+;; and the ones that end in -FORM or -FORMS make a part of GROUP-END.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %vm-exact-literal-clause ()
+    "The clause for a literal that is compared byte by byte, as it is."
+    '(;; Compare eight bytes at a time, then four, then one.
+      (not case-fold)
+      (when (> (+ pos length) stop)
+        (return-from literal-end -1))
+      (sb-sys:with-pinned-objects (literal)
+        (let ((lsap (sb-sys:vector-sap literal))
+              (i 0))
+          (declare (type fixnum i))
+          (loop while (<= (+ i 8) length)
+                do (unless (= (sb-sys:sap-ref-64 sap (+ pos i))
+                              (sb-sys:sap-ref-64 lsap i))
+                     (return-from literal-end -1))
+                   (incf i 8))
+          (when (<= (+ i 4) length)
+            (unless (= (sb-sys:sap-ref-32 sap (+ pos i))
+                       (sb-sys:sap-ref-32 lsap i))
+              (return-from literal-end -1))
+            (incf i 4))
+          (loop while (< i length)
+                do (unless (= (sb-sys:sap-ref-8 sap (+ pos i))
+                              (sb-sys:sap-ref-8 lsap i))
+                     (return-from literal-end -1))
+                   (incf i))
+          (+ pos length)))))
+
+  (defun %vm-ascii-literal-clause ()
+    "The clause for a literal of ASCII, which is compared in lower case."
+    '(;; The literal is all ASCII, and kept in lower case, so
+      ;; the text is brought to lower case byte by byte.
+      (or (not utf8) (every (lambda (b) (< b 128)) literal))
+      (when (> (+ pos length) stop)
+        (return-from literal-end -1))
+      (dotimes (i length (+ pos length))
+        (unless (= (folded-byte (byte-at (+ pos i)))
+                   (aref literal i))
+          (return-from literal-end -1)))))
+
+  (defun %vm-utf8-literal-clause ()
+    "The clause for a literal that has a character that is not ASCII."
+    '(t
+      ;; The literal has a character that is not ASCII.  That
+      ;; may take other bytes in the other case, so we read
+      ;; characters and compare them in lower case.
+      (sb-sys:with-pinned-objects (literal)
+        (loop with lit-sap = (sb-sys:vector-sap literal)
+              with li of-type fixnum = 0
+              with si of-type fixnum = pos
+              while (< li length)
+              do (when (>= si stop)
+                   (return-from literal-end -1))
+                 (let ((lb (aref literal li))
+                       (sb (byte-at si)))
+                   (if (and (< lb 128) (< sb 128))
+                       (progn
+                         (unless (= (folded-byte sb) lb)
+                           (return-from literal-end -1))
+                         (incf li)
+                         (incf si))
+                       (multiple-value-bind (lcp next-li)
+                           (if (< lb 128)
+                               (values lb (1+ li))
+                               (utf8-decode-sap lit-sap li length))
+                         (multiple-value-bind (scp next-si)
+                             (decode-at si)
+                           (when (< scp 0)
+                             (return-from literal-end -1))
+                           (unless (= (fold-code scp t t)
+                                      (fold-code lcp t t))
+                             (return-from literal-end -1))
+                           (setf li next-li
+                                 si next-si)))))
+              finally (return si)))))
+
+  (defun %vm-literal-end-function ()
+    "LITERAL-END of a LITERAL: where it ends if it matches at POS, or -1."
+    `(literal-end (literal)
+      (declare (type ub8-vector literal))
+      (let ((length (length literal)))
+        (declare (type fixnum length))
+        (cond
+          ,(%vm-exact-literal-clause)
+          ,(%vm-ascii-literal-clause)
+          ,(%vm-utf8-literal-clause)))))
+
+  (defun %vm-group-end-folded-form ()
+    "The code of GROUP-END for the characters of UTF-8 in both cases."
+    '(when (and case-fold utf8)
+      ;; a character may take other bytes in the other case
+      (loop with gi of-type fixnum = first
+            with si of-type fixnum = pos
+            while (< gi last)
+            do (when (>= si stop)
+                 (return-from group-end -1))
+               (multiple-value-bind (gcp gnext) (decode-at gi)
+                 (multiple-value-bind (scp snext) (decode-at si)
+                   (declare (type fixnum gcp gnext scp snext))
+                   (unless (if (or (< gcp 0) (< scp 0))
+                               (and (< gcp 0) (< scp 0)
+                                    (= (byte-at gi) (byte-at si)))
+                               (= (fold-code gcp t t)
+                                  (fold-code scp t t)))
+                     (return-from group-end -1))
+                   (setf gi gnext
+                         si snext)))
+            finally (return-from group-end si))))
+
+  (defun %vm-group-end-bytes-forms ()
+    "The forms of GROUP-END that compare the bytes of the group."
+    '((when (> (+ pos length) stop)
+        (return-from group-end -1))
+      (if case-fold
+          (dotimes (i length (+ pos length))
+            (unless (= (folded-byte (byte-at (+ pos i)))
+                       (folded-byte (byte-at (+ first i))))
+              (return-from group-end -1)))
+          (dotimes (i length (+ pos length))
+            (unless (= (byte-at (+ pos i)) (byte-at (+ first i)))
+              (return-from group-end -1))))))
+
+  (defun %vm-group-end-function ()
+    "GROUP-END of a NUMBER: where the text of the group matches at POS, or -1.
+A group that has not matched fails."
+    `(group-end (number)
+      (declare (type fixnum number))
+      (let* ((first (aref registers (* 2 number)))
+             (last (aref registers (1+ (* 2 number))))
+             (length (max 0 (- last first))))
+        (declare (type fixnum first last length))
+        (when (or (< first 0) (< last 0))
+          (return-from group-end -1))
+        ,(%vm-group-end-folded-form)
+        ,@(%vm-group-end-bytes-forms)))))
+
 (defmacro with-vm-strings (&body body)
   "Define LITERAL-END and GROUP-END, which return where a string matched at POS
 ends, or -1 if it does not match."
-  `(labels ((literal-end (literal)
-              (declare (type ub8-vector literal))
-              (let ((length (length literal)))
-                (declare (type fixnum length))
-                (cond
-                  ;; Compare eight bytes at a time, then four, then one.
-                  ((not case-fold)
-                   (when (> (+ pos length) stop)
-                     (return-from literal-end -1))
-                   (sb-sys:with-pinned-objects (literal)
-                     (let ((lsap (sb-sys:vector-sap literal))
-                           (i 0))
-                       (declare (type fixnum i))
-                       (loop while (<= (+ i 8) length)
-                             do (unless (= (sb-sys:sap-ref-64 sap (+ pos i))
-                                           (sb-sys:sap-ref-64 lsap i))
-                                  (return-from literal-end -1))
-                                (incf i 8))
-                       (when (<= (+ i 4) length)
-                         (unless (= (sb-sys:sap-ref-32 sap (+ pos i))
-                                    (sb-sys:sap-ref-32 lsap i))
-                           (return-from literal-end -1))
-                         (incf i 4))
-                       (loop while (< i length)
-                             do (unless (= (sb-sys:sap-ref-8 sap (+ pos i))
-                                           (sb-sys:sap-ref-8 lsap i))
-                                  (return-from literal-end -1))
-                                (incf i))
-                       (+ pos length))))
-                  ;; The literal is all ASCII, and kept in lower case, so
-                  ;; the text is brought to lower case byte by byte.
-                  ((or (not utf8) (every (lambda (b) (< b 128)) literal))
-                   (when (> (+ pos length) stop)
-                     (return-from literal-end -1))
-                   (dotimes (i length (+ pos length))
-                     (unless (= (folded-byte (byte-at (+ pos i)))
-                                (aref literal i))
-                       (return-from literal-end -1))))
-                  (t
-                   ;; The literal has a character that is not ASCII.  That
-                   ;; may take other bytes in the other case, so we read
-                   ;; characters and compare them in lower case.
-                   (sb-sys:with-pinned-objects (literal)
-                     (loop with lit-sap = (sb-sys:vector-sap literal)
-                           with li of-type fixnum = 0
-                           with si of-type fixnum = pos
-                           while (< li length)
-                           do (when (>= si stop)
-                                (return-from literal-end -1))
-                              (let ((lb (aref literal li))
-                                    (sb (byte-at si)))
-                                (if (and (< lb 128) (< sb 128))
-                                    (progn
-                                      (unless (= (folded-byte sb) lb)
-                                        (return-from literal-end -1))
-                                      (incf li)
-                                      (incf si))
-                                    (multiple-value-bind (lcp next-li)
-                                        (if (< lb 128)
-                                            (values lb (1+ li))
-                                            (utf8-decode-sap lit-sap li length))
-                                      (multiple-value-bind (scp next-si)
-                                          (decode-at si)
-                                        (when (< scp 0)
-                                          (return-from literal-end -1))
-                                        (unless (= (fold-code scp t t)
-                                                   (fold-code lcp t t))
-                                          (return-from literal-end -1))
-                                        (setf li next-li
-                                              si next-si)))))
-                           finally (return si)))))))
+  `(labels (,(%vm-literal-end-function)
             ;; A back-reference: the text has to be what group NUMBER
             ;; matched.  A group that has not matched fails.
-            (group-end (number)
-              (declare (type fixnum number))
-              (let* ((first (aref registers (* 2 number)))
-                     (last (aref registers (1+ (* 2 number))))
-                     (length (max 0 (- last first))))
-                (declare (type fixnum first last length))
-                (when (or (< first 0) (< last 0))
-                  (return-from group-end -1))
-                (when (and case-fold utf8)
-                  ;; a character may take other bytes in the other case
-                  (loop with gi of-type fixnum = first
-                        with si of-type fixnum = pos
-                        while (< gi last)
-                        do (when (>= si stop)
-                             (return-from group-end -1))
-                           (multiple-value-bind (gcp gnext) (decode-at gi)
-                             (multiple-value-bind (scp snext) (decode-at si)
-                               (declare (type fixnum gcp gnext scp snext))
-                               (unless (if (or (< gcp 0) (< scp 0))
-                                           (and (< gcp 0) (< scp 0)
-                                                (= (byte-at gi) (byte-at si)))
-                                           (= (fold-code gcp t t)
-                                              (fold-code scp t t)))
-                                 (return-from group-end -1))
-                               (setf gi gnext
-                                     si snext)))
-                        finally (return-from group-end si)))
-                (when (> (+ pos length) stop)
-                  (return-from group-end -1))
-                (if case-fold
-                    (dotimes (i length (+ pos length))
-                      (unless (= (folded-byte (byte-at (+ pos i)))
-                                 (folded-byte (byte-at (+ first i))))
-                        (return-from group-end -1)))
-                    (dotimes (i length (+ pos length))
-                      (unless (= (byte-at (+ pos i)) (byte-at (+ first i)))
-                        (return-from group-end -1)))))))
+            ,(%vm-group-end-function))
      ,@body))
 
 (defmacro with-vm-conditions (&body body)
