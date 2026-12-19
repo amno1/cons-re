@@ -193,9 +193,9 @@ before it is stored, so threads asking at once only repeat the work.")
 
 (declaim (inline word-code-p space-code-p))
 
-;; Not the CHARACTER-CLASSES predicates: these are inline and sit on the hot
-;; paths of the matchers, where character-classes take a character and a
-;; repertoire. Past ASCII, they use the same tables as the other classes.
+;; These do not call the CHARACTER-CLASSES predicates, which take a character
+;; and a repertoire.  These are inline, because they sit on the hot paths of
+;; the matchers.  Past ASCII they use the same tables as the other classes.
 (defun word-code-p (code &optional (utf8-p t))
   "Return true if character CODE is a word constituent (alnum or _)."
   (declare (type fixnum code))
@@ -261,8 +261,8 @@ before it is stored, so threads asking at once only repeat the work.")
   (cond ((not case-fold) code)
         ((< code 128) (aref +ascii-fold-table+ code))
         (utf8-p
-         ;; Lower case letters with no upper case of their own, as GNU grep
-         ;; folds them, to the letter that has one.
+         ;; A lower case letter that has no upper case of its own is folded
+         ;; to the letter that has one, as GNU grep does.
          (case code
            (#x17F 115) (#x131 105) (#x3C2 963) (#xB5 956) (#x345 953)
            (#x1FBE 953) (#x3D0 946) (#x3D1 952) (#x3D5 966) (#x3D6 960)

@@ -19,8 +19,9 @@
 ;;; A nondeterministic automaton over bytes, made from the parsed regexp, for
 ;;; the lazy DFA in regex-dfa.cl.
 ;;;
-;;; It may accept more than the regexp does, but no less. A back-reference can
-;;; be any string. Non-ASCII characters are any runs of high bytes.
+;;; It may accept more than the regexp does, but never less.  A back-reference
+;;; can stand for any string, and a non-ASCII character for any run of high
+;;; bytes.
 
 ;;; Code:
 
@@ -93,7 +94,8 @@ character that is not ASCII."
         one)))
 
 (defun %folds (nfa code)
-  "The ASCII codes that CODE stands for, given whether NFA ignores case."
+  "Return the ASCII codes that CODE stands for: itself, and its other case if
+NFA ignores case."
   (declare (type (integer 0 127) code))
   (if (nfa-case-fold nfa)
       (list code (char-code (char-upcase (code-char code)))
@@ -271,9 +273,9 @@ WANTED is nil, then NEXT."
     (t node)))
 
 (defun build-nfa (ast case-fold utf8 &optional backward)
-  "The automaton of the parsed regexp AST, and its first state, or nil if it
-would be too large.  Ignoring case and UTF8 are as the regexp was compiled.
-The automaton reads from right to left if BACKWARD."
+  "Build the automaton of the parsed regexp AST.  Return it and its first
+state, or nil if it would be too large.  CASE-FOLD and UTF8 are as the regexp
+was compiled.  If BACKWARD, the automaton reads from right to left."
   (catch 'too-large
     (let ((nfa (make-nfa :case-fold (and case-fold t) :utf8 (and utf8 t)
                          :backward (and backward t))))

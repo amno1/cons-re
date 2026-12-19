@@ -14,49 +14,54 @@
 ;;;; You should have received a copy of the GNU General Public License
 ;;;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-;;; The Aho-Corasick automaton, which finds the leftmost match and the longest
-;;; there: a state where a string ends does not fail to another.  The states,
-;;; numbered by depth, are kept in one vector.  The first have a full row, which
-;;; holds a transition for each byte class and the length of a match that ends
-;;; there.  The others hold that length with the number of their children, the
-;;; state to try next, the classes of the children, four to a word, and the
-;;; transitions to them.  A transition is the offset of a state, with
-;;; +SET-ACCEPT+ if a match ends there, or +SET-DEAD+.
+;;; This is an Aho-Corasick automaton.  It finds the leftmost match, and the
+;;; longest one at that position.  A state where a string ends has no failure
+;;; link to another string.
+;;;
+;;; The states are numbered by depth and kept in one vector.  The first states
+;;; have a full row: a transition for each byte class, and the length of the
+;;; match that ends there.  The other states hold that length, the number of
+;;; their children, the state to try next if no child fits, the byte classes of
+;;; the children (four to a word) and the transitions to them.
+;;;
+;;; A transition is the offset of a state.  +SET-ACCEPT+ is added if a match
+;;; ends in that state.  +SET-DEAD+ is a transition to nowhere.
 
 (in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
 
 (defvar *set-row-limit* (ash 1 20)
-  "The most entries the full rows of a string set have: 4 MiB.")
+  "Maximum number of entries in the full rows of a string set (4 MiB).")
 
 (defconstant +set-max-states+ (ash 1 22)
-  "The most states the strings of a set may make.")
+  "Maximum number of states the strings of a set may need.")
 
 (defconstant +set-accept+ (ash 1 31)
-  "The bit of a transition that says a match ends where it leads.")
+  "Bit added to a transition when a match ends in the state it leads to.")
 
 (defconstant +set-dead+ (1- (ash 1 31))
-  "The transition that no match can come after.")
+  "Transition to a dead end: no match can continue from there.")
 
 (defconstant +set-lanes+ 6
-  "How many spans of a window are read side by side.")
+  "Number of parts a window is cut into and read side by side.")
 
 (defconstant +set-prefix+ 256
-  "Bytes read in one lane first, where a match may well be.")
+  "Bytes at the start of a search that are read in one lane, before the six
+lanes begin.")
 
 (defconstant +set-first-window+ 4096
-  "Bytes six lanes first share.")
+  "Size of the first window that is read in six lanes.")
 
 (defconstant +set-last-window+ (ash 1 16)
-  "The most bytes six lanes share, as a window with a match is read for.")
+  "Size of the largest window.  Each window is twice the one before it.")
 
 (deftype set-index ()
   "A state, an offset in the table, or a position in a string."
   '(integer 0 #.(ash 1 30)))
 
 (deftype set-entry ()
-  "A transition: a set-index, with +SET-ACCEPT+ or without, or +SET-DEAD+."
+  "A transition: a set-index, maybe with +SET-ACCEPT+ added, or +SET-DEAD+."
   '(unsigned-byte 32))
 
 (deftype set-vector ()
@@ -69,47 +74,48 @@
 
 (defstruct (string-set (:conc-name set-) (:constructor %make-set)
                        (:copier nil) (:predicate nil))
-  "A table that finds any of many strings.  Threads may share it."
+  "A table for finding any of many strings.  Threads can share it."
   (classes nil :type (simple-array (unsigned-byte 8) (256)))
   (table nil :type set-vector)
   ;; where the full rows end
   (rows-end 0 :type set-index)
   (width 1 :type (integer 1 256))
-  ;; for a few dozen strings, which are found faster without the table
+  ;; for a few dozen strings, which Fat Teddy finds faster than the table
   (fat nil :type (or null fat-teddy))
-  ;; the bytes the strings begin with, if they are few enough to look for
+  ;; a prefilter for the bytes the strings begin with, if there are few enough
   (first nil :type (or null re-prefilter))
-  ;; enough states have rows for six lanes to be worth it
+  ;; true if enough states have full rows for six lanes to pay off
   (shallow nil :type boolean)
-  ;; the length of the longest string
+  ;; length of the longest string
   (longest 1 :type set-index)
-  ;; the trie of the literal strings, for matching at one place
+  ;; the strings as a trie, for matching at one position
   (start nil :type set-vector)
   (edges nil :type set-octets)
   (ends nil :type simple-bit-vector)
-  ;; by class, the root's child or 0
+  ;; the child of the root for each byte class, or 0
   (root nil :type set-vector))
 
 (defun %words (size)
-  "SIZE zeros of 32 bits."
+  "Make a vector of SIZE zero 32-bit words."
   (declare (type set-index size))
   (make-array size :element-type '(unsigned-byte 32) :initial-element 0))
 
 (defun %octets (size)
-  "SIZE zeros of 8 bits."
+  "Make a vector of SIZE zero bytes."
   (declare (type set-index size))
   (make-array size :element-type '(unsigned-byte 8) :initial-element 0))
 
 (defun %flags (size)
-  "SIZE zero bits."
+  "Make a bit vector of SIZE zeros."
   (declare (type set-index size))
   (make-array size :element-type 'bit :initial-element 0))
 
 ;;; The strings
 
 (defun %set-literal (codes case-fold utf8)
-  "The bytes of CODES, or nil if they cannot be one of a set: if there are
-none, one is a newline, or case is ignored and one is not ASCII."
+  "Return the bytes of CODES, or nil if they cannot be a string of the set.
+That is so if there are none, if one is a newline, or if case is ignored and
+one is not ASCII."
   (when (and codes
              (not (member 10 codes))
              (or (not case-fold)
@@ -117,7 +123,7 @@ none, one is a newline, or case is ignored and one is not ASCII."
     (make-literal codes case-fold utf8)))
 
 (defun %string-octets (string case-fold utf8)
-  "As %SET-LITERAL for the characters of STRING."
+  "Like %SET-LITERAL, but for the characters of STRING."
   (declare (type string string))
   (let* ((simple (coerce string 'simple-string))
          (bytes (make-array (length simple) :element-type '(unsigned-byte 8))))
@@ -132,13 +138,13 @@ none, one is a newline, or case is ignored and one is not ASCII."
               (if (and case-fold (<= 65 code 90)) (+ code 32) code))))))
 
 (defun %whole-literal (branch case-fold utf8)
-  "The bytes of BRANCH if it is one string and nothing else, or nil."
+  "Return the bytes of BRANCH if it is a single string and nothing else."
   (let ((items (flatten-node branch)))
     (when (every #'char-item-p items)
       (%set-literal (mapcar #'second items) case-fold utf8))))
 
-;;; The trie of the literal strings, as it is made: each state has a first
-;;; child and a next sibling
+;;; The trie of the strings as it is built: each state has a first child and
+;;; a next sibling.
 
 (defstruct (set-tree (:conc-name tree-) (:copier nil) (:predicate nil))
   (child nil :type set-vector)
@@ -148,7 +154,7 @@ none, one is a newline, or case is ignored and one is not ASCII."
   (count 1 :type set-index))
 
 (defun %tree-child (tree state class)
-  "The child of STATE in TREE on CLASS, which is added if there is none."
+  "Return the child of STATE in TREE on CLASS.  Add it if there is none."
   (declare (type set-tree tree)
            (type set-index state)
            (type (unsigned-byte 8) class))
@@ -166,12 +172,12 @@ none, one is a newline, or case is ignored and one is not ASCII."
                   (return new))))
 
 (defun %make-tree (strings classes size)
-  "The tree of STRINGS, which has at most SIZE states."
+  "Build the trie of STRINGS.  It can have at most SIZE states."
   (declare (type (simple-array (unsigned-byte 8) (256)) classes)
            (type set-index size))
   (let ((tree (make-set-tree :child (%words size) :sibling (%words size)
                              :class (%octets size) :ends (%flags size)))
-        ;; the root has many children, too many to look through for each
+        ;; the root has too many children to look through each time
         (root (%words 256)))
     (dolist (string strings tree)
       (declare (type ub8-vector string))
@@ -186,8 +192,9 @@ none, one is a newline, or case is ignored and one is not ASCII."
         (setf (sbit (tree-ends tree) state) 1)))))
 
 (defun %number-states (tree)
-  "The children's starts, the classes and the ends of the states of TREE,
-numbered anew so that the children of each state follow one another."
+  "Renumber the states of TREE so the children of each state are together.
+Return where the children of each state start, the byte class of each state,
+and whether a string ends in it."
   (declare (type set-tree tree))
   (let* ((count (tree-count tree))
          (start (%words (1+ count)))
@@ -208,23 +215,23 @@ numbered anew so that the children of each state follow one another."
     (setf (aref start count) tail)
     (values start edges ends)))
 
-;;; Where to go on a byte that no child is for
+;;; Where to go on a byte that none of the children takes
 
 (defstruct (set-links (:conc-name links-) (:copier nil) (:predicate nil))
-  "The numbered tree, with where each state goes on when it has no child."
+  "The renumbered trie, and where each state goes when no child fits."
   (start nil :type set-vector)
   (edges nil :type set-octets)
   (ends nil :type simple-bit-vector)
   (count 1 :type set-index)
   (root nil :type set-vector)
-  ;; by state: the one to try next, or COUNT for none, and the length of the
-  ;; match that ends there, or 0
+  ;; for each state: the state to try next, or COUNT for none, and the length
+  ;; of the match that ends there, or 0
   (fail nil :type set-vector)
   (lengths nil :type set-vector))
 
 (declaim (inline %child-of))
 (defun %child-of (start edges state class)
-  "The child of STATE on CLASS, or 0."
+  "Return the child of STATE on CLASS, or 0 if there is none."
   (declare (type set-vector start)
            (type set-octets edges)
            (type set-index state)
@@ -236,7 +243,7 @@ numbered anew so that the children of each state follow one another."
         finally (return 0)))
 
 (defun %root-table (start edges)
-  "By class, the child of the root in the tree of START and EDGES, or 0."
+  "Return a table of the children of the root by byte class, 0 for none."
   (declare (type set-vector start)
            (type set-octets edges))
   (loop with root = (%words 256)
@@ -245,7 +252,8 @@ numbered anew so that the children of each state follow one another."
         finally (return root)))
 
 (defun %next-state (links state class)
-  "The state after STATE, which may be none, on CLASS."
+  "Return the state after STATE on CLASS, following failure links as needed.
+The result is COUNT if there is none."
   (declare (type set-links links)
            (type set-index state)
            (type (unsigned-byte 8) class))
@@ -261,7 +269,8 @@ numbered anew so that the children of each state follow one another."
     (setf state (aref (links-fail links) state))))
 
 (defun %link-children (links state depth)
-  "Set the failure state and match length of the children of STATE, DEPTH deep."
+  "Set the failure state and match length of each child of STATE.
+DEPTH is the depth of the children."
   (declare (type set-links links)
            (type set-index state depth))
   (loop with fail = (links-fail links)
@@ -271,7 +280,8 @@ numbered anew so that the children of each state follow one another."
           from (aref (links-start links) state)
             below (aref (links-start links) (1+ state))
         do (cond ((= (sbit (links-ends links) child) 1)
-                  ;; nothing that begins later may be taken now
+                  ;; a string ends here, so a match that begins later must not
+                  ;; be taken instead
                   (setf (aref fail child) count
                         (aref lengths child) depth))
                  ((plusp state)
@@ -282,7 +292,7 @@ numbered anew so that the children of each state follow one another."
                           (if (< next count) (aref lengths next) 0)))))))
 
 (defun %link (tree)
-  "The links of the states of TREE."
+  "Number the states of TREE and give each its failure state and match length."
   (declare (type set-tree tree))
   (multiple-value-bind (start edges ends) (%number-states tree)
     (let* ((count (tree-count tree))
@@ -304,7 +314,7 @@ numbered anew so that the children of each state follow one another."
 ;;; The table
 
 (defstruct (set-layout (:conc-name layout-) (:copier nil) (:predicate nil))
-  "The position in the table of each state, and the size of the table."
+  "Where each state goes in the table, and how big the table is."
   (links nil :type set-links)
   (width 1 :type (integer 1 256))
   (rows 1 :type set-index)
@@ -312,15 +322,15 @@ numbered anew so that the children of each state follow one another."
   (size 0 :type set-index))
 
 (defun %kids (links state)
-  "How many children STATE has."
+  "Return the number of children of STATE."
   (declare (type set-links links)
            (type set-index state))
   (the set-index (- (the set-index (aref (links-start links) (1+ state)))
                     (the set-index (aref (links-start links) state)))))
 
-;; The layout of the table for LINKS, whose full rows have a transition for each
-;; of WIDTH byte classes, or nil if the table would be too big.
 (defun %layout (links width)
+  "Lay out the table for LINKS, or return nil if it would be too big.  The
+full rows have a transition for each of WIDTH byte classes."
   (declare (type set-links links)
            (type (integer 1 256) width))
   (let* ((count (links-count links))
@@ -343,7 +353,7 @@ numbered anew so that the children of each state follow one another."
                        :offsets offsets :size size))))
 
 (defun %entry (layout state)
-  "The transition to STATE, which may be none."
+  "Return the transition that leads to STATE, which can be none."
   (declare (type set-layout layout)
            (type set-index state))
   (let ((links (layout-links layout)))
@@ -353,7 +363,7 @@ numbered anew so that the children of each state follow one another."
           (t (aref (layout-offsets layout) state)))))
 
 (defun %write-row (layout table state)
-  "Write the row of STATE in TABLE."
+  "Write the full row of STATE into TABLE."
   (declare (type set-layout layout)
            (type set-vector table)
            (type set-index state))
@@ -377,7 +387,8 @@ numbered anew so that the children of each state follow one another."
 
 (declaim (inline %packed-classes))
 (defun %packed-classes (edges at last)
-  "The classes in EDGES from AT, four to a word, with LAST for any after it."
+  "Pack four byte classes of EDGES, from AT on, into a word.  Positions past
+LAST get the class at LAST."
   (declare (type set-octets edges)
            (type set-index at last))
   (let ((word 0))
@@ -387,7 +398,7 @@ numbered anew so that the children of each state follow one another."
                                    (* 8 i)))))))
 
 (defun %write-list (layout table state)
-  "Write STATE, which has no row, in TABLE."
+  "Write STATE, which has no full row, into TABLE."
   (declare (type set-layout layout)
            (type set-vector table)
            (type set-index state))
@@ -415,8 +426,8 @@ numbered anew so that the children of each state follow one another."
 ;;; Building
 
 (defun %set-classes (strings case-fold)
-  "Number the bytes that STRINGS use; return the numbers and how many.  The
-number 0 is for the others, and no string holds a newline."
+  "Give each byte that STRINGS use a class number.  Return the table of
+classes and the number of classes.  Class 0 is for all the other bytes."
   (let ((classes (%octets 256))
         (count 1))
     (declare (type (integer 1 256) count))
@@ -431,7 +442,8 @@ number 0 is for the others, and no string holds a newline."
     (values classes count)))
 
 (defun %first-bytes (strings case-fold)
-  "A prefilter for the first bytes of STRINGS, if at most four, or nil."
+  "Return a prefilter for the first bytes of STRINGS, or nil if there are
+more than four of them."
   (declare (type list strings)
            ;; a set of bytes is an integer of 128 bits
            (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -452,7 +464,7 @@ number 0 is for the others, and no string holds a newline."
            found))))
 
 (defun %longest (strings)
-  "The length of the longest of STRINGS."
+  "Return the length of the longest of STRINGS."
   (declare (type list strings))
   (let ((longest 1))
     (declare (type set-index longest))
@@ -460,7 +472,7 @@ number 0 is for the others, and no string holds a newline."
       (setf longest (max longest (length (the ub8-vector string)))))))
 
 (defun %write-set (layout classes strings case-fold)
-  "The set that LAYOUT lays out, which is that of STRINGS."
+  "Make the set of STRINGS, with a table written from LAYOUT."
   (declare (type set-layout layout)
            (type list strings)
            (type (simple-array (unsigned-byte 8) (256)) classes))
@@ -484,7 +496,7 @@ number 0 is for the others, and no string holds a newline."
                :ends (links-ends links))))
 
 (defun %scanned-set (tree classes fat)
-  "The set that is scanned for with FAT, which needs TREE but no table."
+  "Make a set that FAT scans for.  It needs TREE but no table."
   (declare (type set-tree tree)
            (type (simple-array (unsigned-byte 8) (256)) classes))
   (multiple-value-bind (start edges ends) (%number-states tree)
@@ -493,7 +505,7 @@ number 0 is for the others, and no string holds a newline."
                :start start :edges edges :ends ends)))
 
 (defun %build-set (strings case-fold)
-  "The set of STRINGS, or nil if they are too long together."
+  "Make a set of STRINGS, or return nil if they are too long together."
   (let ((size 1))
     (declare (type set-index size))
     (dolist (string strings)
@@ -511,7 +523,8 @@ number 0 is for the others, and no string holds a newline."
 
 (defun make-string-set (strings &key case-fold (utf8 t)
                                     (few +re-teddy-max-literals+))
-  "A set of STRINGS, or nil if there are FEW or fewer, or one does not fit."
+  "Make a set of STRINGS.  Return nil if there are FEW or fewer of them, or if
+one of them cannot be a string of the set."
   (when (nthcdr few strings)
     (let ((literals (loop for string in strings
                           for bytes = (%string-octets string case-fold utf8)
@@ -520,7 +533,8 @@ number 0 is for the others, and no string holds a newline."
       (%build-set literals case-fold))))
 
 (defun make-regexp-string-set (regexp)
-  "A string set for REGEXP if it is a choice among many strings, or nil."
+  "Make a string set for REGEXP if it is a choice among many strings, else
+return nil."
   (declare (type compiled-regexp regexp))
   (unless (= (re-line-delim regexp) 10)
     (return-from make-regexp-string-set nil))
@@ -538,8 +552,9 @@ number 0 is for the others, and no string holds a newline."
 ;;; Searching
 
 (defun %run-rows (set sap at end state)
-  "Go on from STATE, which has a row, while the states have one.  Return the
-place and transition that leave the rows, or END and the state there."
+  "Read on from AT in STATE while the states have full rows.  Return the
+position where a transition leaves the rows, and that transition.  If the
+input ends first, return END and the state there."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum at end)
@@ -559,7 +574,8 @@ place and transition that leave the rows, or END and the state there."
 
 (declaim (inline %listed))
 (defun %listed (table state class)
-  "The transition of STATE, which has no row, to its child on CLASS, or nil."
+  "Return the transition from STATE to its child on CLASS, or nil if it has
+none.  STATE has no full row."
   (declare (type set-vector table)
            (type set-index state)
            (type (unsigned-byte 8) class))
@@ -583,7 +599,7 @@ place and transition that leave the rows, or END and the state there."
               (try 3)))))))
 
 (defun %list-step (set state class)
-  "The transition from STATE, which has no row, on CLASS."
+  "Return the transition from STATE on CLASS.  STATE has no full row."
   (declare (type string-set set)
            (type set-index state)
            (type (unsigned-byte 8) class))
@@ -601,8 +617,9 @@ place and transition that leave the rows, or END and the state there."
         (setf state next))))
 
 (defun %advance (set sap at end state)
-  "Read on from AT in STATE until a transition accepts or is dead.  Return
-where that is and the transition, or END and anything."
+  "Read on from AT in STATE until a transition accepts or is dead.  Return the
+position and that transition.  If the input ends first, return END and the
+state there."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum at end)
@@ -622,7 +639,7 @@ where that is and the transition, or END and anything."
 
 (declaim (inline %step))
 (defun %step (set state class)
-  "The transition from STATE on CLASS."
+  "Return the transition from STATE on CLASS."
   (declare (type string-set set)
            (type set-index state)
            (type (unsigned-byte 8) class))
@@ -630,23 +647,25 @@ where that is and the transition, or END and anything."
       (aref (set-table set) (+ state class))
       (%list-step set state class)))
 
-;;; Six lanes: six parts of a window read side by side, so that the table
-;;; is waited for in six places at once.  Each begins as many bytes early as
-;;; the longest string less one, from the root.
+;;; Six lanes: a window is cut into six parts that are read side by side, so
+;;; the processor waits for the table in six places at once.  Each part starts
+;;; at the root, as many bytes early as the longest string less one, so that no
+;;; string is missed where two parts meet.
 
 (deftype set-lanes ()
   '(simple-array (unsigned-byte 32) (#.+set-lanes+)))
 
 (defun %dense-lanes (set sap states from stride n length)
-  "Read on in the six lanes, from their Nth byte of LENGTH, while STATES all
-have rows.  Return the byte stopped at and true if STATES have read it."
+  "Read on in the six lanes, which have read N of their LENGTH bytes, while all
+STATES have full rows.  Return the index of the byte it stopped at, and true if
+the lanes have already read that byte."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type set-lanes states)
            (type set-index n length stride)
            (type fixnum from)
-           ;; the registers of NIL and of the thread, where the compiler can
-           ;; spare them
+           ;; let the compiler use the registers of NIL and of the thread,
+           ;; if it has a use for them
            #+#.(cl:if (cl:find-symbol "UNPIN-NIL" "SB-EXT") '(and) '(or))
            (sb-ext:unpin-nil)
            #+#.(cl:if (cl:find-symbol "UNPIN-THREAD" "SB-EXT") '(and) '(or))
@@ -680,8 +699,8 @@ have rows.  Return the byte stopped at and true if STATES have read it."
                           a4 (next a4 q) q (the fixnum (+ q stride))
                           a5 (next a5 q)))))
       (if (= rows-end (length table))
-          ;; every state has a row, so a transition that leaves them has the
-          ;; accept bit or is dead, and the others are less than 2^30
+          ;; every state has a full row, so a transition that leaves the rows
+          ;; has the accept bit or is dead, and all others are below 2^30
           (unless (logtest (logior a0 a1 a2 a3 a4 a5) #xc0000000)
             (loop while (< p p-end)
                   do (step-all)
@@ -707,8 +726,9 @@ have rows.  Return the byte stopped at and true if STATES have read it."
     (values (the set-index (- p from)) stepped)))
 
 (defun %lane-hit (set sap states from stride n length)
-  "After each lane has read its Nth byte: where the first string to end in the
-lanes is, and the transition there; nil if no lane has found one."
+  "Look for a string that ends in a lane that has read N bytes.  Return the
+position where the first one ends and the transition there, or nil if no lane
+has found one."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type set-lanes states)
@@ -716,7 +736,7 @@ lanes is, and the transition there; nil if no lane has found one."
            (type set-index stride n length))
   (dotimes (lane +set-lanes+ nil)
     (when (>= (aref states lane) +set-accept+)
-      ;; an earlier lane may yet find one before this
+      ;; an earlier lane may still find one before this one
       (dotimes (earlier lane)
         (let* ((begin (the fixnum (+ from (the fixnum (* earlier stride)))))
                (end (the fixnum (+ begin length))))
@@ -732,8 +752,8 @@ lanes is, and the transition there; nil if no lane has found one."
                       (aref states lane))))))
 
 (defun %lanes (set sap from stop state)
-  "As %ADVANCE from FROM to STOP in six lanes, for a state that does not
-accept, in a span much longer than the longest string."
+  "Do %ADVANCE from FROM to STOP, but in six lanes.  STATE does not accept, and
+the span is much longer than the longest string."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum from stop)
@@ -756,7 +776,7 @@ accept, in a span much longer than the longest string."
         (setf n next)
         (when (>= n length)
           (return))
-        ;; some lane is in a state with a list, or comes to a match
+        ;; a lane is in a state without a full row, or has found a match
         (unless stepped
           (dotimes (lane +set-lanes+)
             (setf (aref states lane)
@@ -769,14 +789,14 @@ accept, in a span much longer than the longest string."
         (when at
           (return-from %lanes (values at hit))))
       (incf n))
-    ;; the last lane stops short by the bytes that did not divide
+    ;; the last lane is short by the bytes left over from the division
     (%advance set sap (the fixnum (+ from (the set-index
                                               (+ (* (1- +set-lanes+) stride)
                                                  length))))
               stop (aref states (1- +set-lanes+)))))
 
 (defun %windowed-search (set sap start end)
-  "STRING-SET-SEARCH in windows that grow, each read in six lanes."
+  "Do STRING-SET-SEARCH in windows of growing size, each read in six lanes."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
@@ -804,7 +824,8 @@ accept, in a span much longer than the longest string."
     end))
 
 (defun %first-search (set sap start end)
-  "STRING-SET-SEARCH, skipping from the root to a byte a string begins with."
+  "Do STRING-SET-SEARCH, skipping ahead from the root to a byte that a string
+begins with."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
@@ -825,8 +846,8 @@ accept, in a span much longer than the longest string."
         finally (return end)))
 
 (defun string-set-search (set sap start end)
-  "Where a byte of an early string of SET in SAP[START..END) is: no string ends
-before it begins.  END if there is none."
+  "Return the position of a byte of a string of SET in SAP[START..END), or END
+if there is none.  No other string ends before that string begins."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
@@ -841,19 +862,20 @@ before it begins.  END if there is none."
 
 (declaim (inline %length-at))
 (defun %length-at (set state)
-  "The length of the match that ends at STATE."
+  "Return the length of the match that ends in STATE."
   (declare (type string-set set)
            (type set-index state))
   (let ((table (set-table set)))
     (the set-index
-         ;; a row holds it after its transitions, and one bit lower
+         ;; a full row holds it after its transitions, shifted by 8 bits;
+         ;; other states hold it in the first word, shifted by 9 bits
          (if (< state (set-rows-end set))
              (ash (aref table (+ state (set-width set))) -8)
              (ash (aref table state) -9)))))
 
 (defun string-set-match (set sap at limit)
-  "Where the longest string of SET that begins at AT and ends by LIMIT ends,
-or -1."
+  "Return where the longest string of SET that begins at AT and ends by LIMIT
+ends, or -1 if there is none."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum at limit))
@@ -874,7 +896,7 @@ or -1."
         finally (return found)))
 
 (defun %scanned-next (set sap from end)
-  "As STRING-SET-NEXT, for a set with a scanner."
+  "Do STRING-SET-NEXT for a set that has a Fat Teddy scanner."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum from end))
@@ -884,7 +906,7 @@ or -1."
       (values at (string-set-match set sap at end)))))
 
 (defun %walked-next (set sap from end)
-  "As STRING-SET-NEXT, going through the table."
+  "Do STRING-SET-NEXT for a set that is read through its table."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum from end))
@@ -902,8 +924,8 @@ or -1."
            (incf at)))
 
 (defun string-set-next (set sap from end)
-  "Where the leftmost string of SET in SAP[FROM..END) begins, and the longest
-there ends; nil if there is none."
+  "Return where the leftmost string of SET in SAP[FROM..END) begins and where
+the longest string there ends.  Return nil if there is none."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum from end))

@@ -43,7 +43,7 @@
   (pos nil))
 
 (deftype adjustable-vector ()
-  "A vector of any objects that may be extended."
+  "A vector of any objects that can grow."
   'growable-vector)
 
 (declaim (inline const-at))
@@ -260,7 +260,7 @@ n               (let ((b (1- (integer-length set))))
 ;;; Literals
 (declaim (inline fold-codes))
 (defun fold-codes (codes case-fold &optional (utf8 t))
-  "Return character CODES in lower case, if ignoring case."
+  "Return the character CODES in lower case, if ignoring case."
   (if case-fold
       (mapcar (lambda (code) (fold-code code t utf8)) codes)
       codes))
@@ -866,7 +866,8 @@ n               (let ((b (1- (integer-length set))))
             (setf (sbit set byte) 1)))))))
 
 (defun pattern-text (octets utf8)
-  "OCTETS as a string: UTF-8 decoded if UTF8, else a character per byte."
+  "Return OCTETS as a string: decoded as UTF-8 if UTF8, else one character per
+byte."
   (declare (type ub8-vector octets))
   (or (and utf8
            (handler-case (sb-ext:octets-to-string octets :external-format :utf-8)

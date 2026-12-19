@@ -29,19 +29,21 @@
 
 ;;; Results that are numbers
 ;;
-;; The functions of the matchers that are called often return a fixnum, and
-;; say "no" with a negative one, so that the result needs no type test and is
-;; the same as what the machine code of the JIT returns in a register.  What
-;; a negative number means depends on the function:
+;; The functions that are called often return a fixnum, and say "no" with a
+;; negative one.  That way the result needs no type test, and it is the same
+;; thing that the machine code of the JIT returns in a register.  What a
+;; negative number means depends on the function:
 ;;
-;;   %MATCH-IN-SAP-RAW  -1 no match; -(p + 3) no match, and the JIT found that
-;;                      a match cannot begin before p; the -2 of the JIT, for
-;;                      running out of stack, is dealt with inside it
-;;   %MATCH-SAP         -1 no match
-;;   SAP-PREV-CODEPOINT -1 the bytes before POS are not a UTF-8 character
+;;   %MATCH-IN-SAP-RAW  -1 means no match.  -(p + 3) means no match, and that
+;;                      the JIT found that a match cannot begin before p.  The
+;;                      JIT's -2, for running out of stack, is handled inside
+;;                      it and never gets out.
+;;   %MATCH-SAP         -1 means no match.
+;;   SAP-PREV-CODEPOINT -1 means the bytes before POS are not a UTF-8
+;;                      character.
 ;;
-;; The functions that others call return NIL instead, as SEARCH-SAP,
-;; SEARCH-UB8, MATCH-SAP and MATCH-UB8 do.
+;; The functions that other code calls return NIL instead.  SEARCH-SAP,
+;; SEARCH-UB8, MATCH-SAP and MATCH-UB8 are those.
 
 (defconstant +vm-stack-size+ 256)
 (defconstant +vm-stack-limit+ (ash 1 24))
@@ -143,7 +145,8 @@ if it is not a UTF-8 character."
 ;; taken for a word constituent, as in GNU grep.
 (declaim (inline word-or-invalid-p))
 (defun word-or-invalid-p (code utf8)
-  "True if CODE is a word character, or negative: a byte that is not UTF-8."
+  "True if CODE is a word character, or if it is negative, which means a byte
+that is not UTF-8."
   (declare (type fixnum code))
   (or (< code 0) (word-code-p code utf8)))
 
@@ -158,7 +161,7 @@ if it is not a UTF-8 character."
 ;; match that has failed often.
 
 (defconstant +vm-memo-after+ 2000
-  "The number of failures b the choices of a match are remembered.")
+  "Number of failures after which a match starts to remember its choices.")
 
 (defvar *kept-stack* nil
   "A cons of the largest backtracking stack of a search, or nil.")
@@ -762,8 +765,8 @@ when JIT fail-skip identifies fail-pos past a leading disjoint [cs]+ run."
 (declaim (ftype (function (t t t t t t t) (values fixnum &optional))
                 %match-sap))
 (defun %match-sap (regexp sap start beg end stop registers)
-  "Match REGEXP at START in SAP[BEG..END) bounded by STOP.
-Return where the match ends, or -1 if there is none; MATCH-SAP returns nil."
+  "Match REGEXP at START in SAP[BEG..END), bounded by STOP.  Return where the
+match ends, or -1 if there is none.  MATCH-SAP returns nil instead of -1."
   (declare (type compiled-regexp regexp)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start beg end stop)
@@ -776,8 +779,8 @@ Return where the match ends, or -1 if there is none; MATCH-SAP returns nil."
 (declaim (ftype (function (t t t t t t t) (values (or null fixnum) &optional))
                 match-sap))
 (defun match-sap (regexp sap start beg end stop registers)
-  "Match REGEXP at START in SAP[BEG..END) bounded by STOP.
-Return where the match ends, or nil if there is none."
+  "Match REGEXP at START in SAP[BEG..END), bounded by STOP.  Return where the
+match ends, or nil if there is none."
   (let ((end-of-match (%match-sap regexp sap start beg end stop registers)))
     (declare (type fixnum end-of-match))
     (and (>= end-of-match 0) end-of-match)))
@@ -977,7 +980,7 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
     (make-array (* 2 (1+ groups)) :element-type 'fixnum :initial-element -1)))
 
 (defun match-ub8 (regexp octets start beg end stop registers)
-  "Pin OCTETS and call MATCH-SAP."
+  "Call MATCH-SAP on OCTETS, which are kept in place meanwhile."
   ;; The SAP is boxed to be passed to the matcher, which is a full call.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
@@ -988,7 +991,7 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
     (match-sap regexp (sb-sys:vector-sap octets) start beg end stop registers)))
 
 (defun search-ub8 (regexp octets start limit beg end stop registers)
-  "Pin OCTETS and call SEARCH-SAP."
+  "Call SEARCH-SAP on OCTETS, which are kept in place meanwhile."
   ;; The SAP is boxed to be passed to the matcher, which is a full call.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
