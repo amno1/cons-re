@@ -60,9 +60,7 @@ shorter than three bytes")
              (< (aref a at) (aref b at))))))
 
 (defun %fat-by-first (literals case-fold)
-  "A vector that lists the LITERALS under their first byte.  When ignoring
-case, a literal that starts with a lower case letter is also listed under its
-capital."
+  "LITERALS grouped by first byte, capitals too when ignoring case."
   (let ((by-first (make-array 256 :initial-element nil)))
     (dolist (literal literals)
       (declare (type ub8-vector literal))
