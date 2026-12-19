@@ -652,6 +652,18 @@ state there."
 (deftype set-lanes ()
   '(simple-array (unsigned-byte 32) (#.+set-lanes+)))
 
+(declaim (inline %lane-next))
+(defun %lane-next (table classes sap state at)
+  "Return the transition from STATE on the byte at offset AT from SAP, in
+TABLE, where CLASSES says which class the byte is of."
+  (declare (type set-vector table)
+           (type (simple-array (unsigned-byte 8) (256)) classes)
+           (type sb-sys:system-area-pointer sap)
+           (type set-entry state)
+           (type fixnum at)
+           (optimize (speed 3) (safety 0)))
+  (aref table (the fixnum (+ state (aref classes (sb-sys:sap-ref-8 sap at))))))
+
 (defun %dense-lanes (set sap states from stride n length)
   "Read on in the six lanes, which have read N of their LENGTH bytes, while all
 STATES have full rows.  Return the index of the byte it stopped at, and true if
@@ -680,43 +692,38 @@ the lanes have already read that byte."
         (stepped nil))
     (declare (type set-entry a0 a1 a2 a3 a4 a5)
              (type fixnum p p-end))
-    (macrolet ((next (state at)
-                 `(aref table
-                        (the fixnum
-                             (+ ,state
-                                (aref classes
-                                      (sb-sys:sap-ref-8 sap ,at))))))
-               (step-all ()
+    (macrolet ((step-all ()
+                 ;; Each lane reads the byte that is STRIDE after the last.
                  `(let ((q p))
                     (declare (type fixnum q))
-                    (setf a0 (next a0 q) q (the fixnum (+ q stride))
-                          a1 (next a1 q) q (the fixnum (+ q stride))
-                          a2 (next a2 q) q (the fixnum (+ q stride))
-                          a3 (next a3 q) q (the fixnum (+ q stride))
-                          a4 (next a4 q) q (the fixnum (+ q stride))
-                          a5 (next a5 q)))))
+                    (setf a0 (%lane-next table classes sap a0 q)
+                          q (the fixnum (+ q stride))
+                          a1 (%lane-next table classes sap a1 q)
+                          q (the fixnum (+ q stride))
+                          a2 (%lane-next table classes sap a2 q)
+                          q (the fixnum (+ q stride))
+                          a3 (%lane-next table classes sap a3 q)
+                          q (the fixnum (+ q stride))
+                          a4 (%lane-next table classes sap a4 q)
+                          q (the fixnum (+ q stride))
+                          a5 (%lane-next table classes sap a5 q))))
+               (read-while (in-rows)
+                 ;; Read one byte in each lane at a time, until IN-ROWS is
+                 ;; false or the lanes are done.  Then STEPPED says which.
+                 `(when ,in-rows
+                    (loop while (< p p-end)
+                          do (step-all)
+                             (unless ,in-rows
+                               (setf stepped t)
+                               (return))
+                             (incf p)))))
       (if (= rows-end (length table))
           ;; every state has a full row, so a transition that leaves the rows
           ;; has the accept bit or is dead, and all others are below 2^30
-          (unless (logtest (logior a0 a1 a2 a3 a4 a5) #xc0000000)
-            (loop while (< p p-end)
-                  do (step-all)
-                     (when (logtest (logior a0 a1 a2 a3 a4 a5)
-                                    #xc0000000)
-                       (setf stepped t)
-                       (return))
-                     (incf p)))
-          (when (and (< a0 rows-end) (< a1 rows-end)
-                     (< a2 rows-end) (< a3 rows-end)
-                     (< a4 rows-end) (< a5 rows-end))
-            (loop while (< p p-end)
-                  do (step-all)
-                     (unless (and (< a0 rows-end) (< a1 rows-end)
-                                  (< a2 rows-end) (< a3 rows-end)
-                                  (< a4 rows-end) (< a5 rows-end))
-                       (setf stepped t)
-                       (return))
-                     (incf p)))))
+          (read-while (not (logtest (logior a0 a1 a2 a3 a4 a5) #xc0000000)))
+          (read-while (and (< a0 rows-end) (< a1 rows-end)
+                           (< a2 rows-end) (< a3 rows-end)
+                           (< a4 rows-end) (< a5 rows-end)))))
     (setf (aref states 0) a0 (aref states 1) a1
           (aref states 2) a2 (aref states 3) a3
           (aref states 4) a4 (aref states 5) a5)
