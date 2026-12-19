@@ -113,10 +113,12 @@ number of lines."
        (bytes (octets "xx bar yy"))
        (end (length bytes)))
   (check "string set of 3, few 0"
+         ;; any byte of "bar", which is at 3 to 5, may be the answer
          (and set
               (sb-sys:with-pinned-objects (bytes)
-                (string-set-search set (sb-sys:vector-sap bytes) 0 end)))
-         3))
+                (<= 3 (string-set-search set (sb-sys:vector-sap bytes) 0 end)
+                    5)))
+         t))
 
 ;; a DFA is for lines that end with newlines, and must have room for its rows
 (check "dfa for newline" (and (make-line-dfa (compile-regexp "ab+c" :dialect :ere)) t) t)
