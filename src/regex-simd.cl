@@ -1644,6 +1644,43 @@ that does not belong to a UTF-8 character is in no set."
 
 ;;; Counting the lines that match, a chunk at a time
 
+;; The vector part of the count is written by the functions below, when the
+;; count is compiled.  The masks of a vector have a bit for each DELIM in it,
+;; and for each place that is BYTE.  A line ends with BYTE if the place before
+;; its DELIM is BYTE, so the mask of BYTE is shifted by one place.  PREV is
+;; the last place of the vector before, which is the bit that is shifted in.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %eol-tally (width offset)
+    "The code that counts the vector of WIDTH bytes at I plus OFFSET."
+    (declare (type (integer 1 64) width))
+    `(let* ((v (%load-8 sap (+ i ,offset)))
+            (nl (the (unsigned-byte ,width) (%mask-8= v delim-v)))
+            (hit (the (unsigned-byte ,width)
+                      (%mask-8= (%or-8 v fold-v) target))))
+       (incf all (fpopcount nl))
+       (incf matched
+             (fpopcount
+              (logand nl (logior (ldb (byte ,width 0) (ash hit 1))
+                                 prev))))
+       (setf prev (ash hit ,(- 1 width))))))
+
+(defmacro %count-eol-vectors ()
+  "Count the lines that end with BYTE, and all lines, in whole vectors of SAP
+from I on, if the build has vectors."
+  (let ((width (regex-simd-width 1)))
+    (when (plusp width)
+      `(let ((delim-v (%broadcast-8 delim))
+             (target (%broadcast-8 byte))
+             (fold-v (%broadcast-8 fold-bit)))
+         (loop while (<= (+ i ,(* 4 width)) end)
+               do ,@(loop for k below 4
+                          collect (%eol-tally width (* k width)))
+                  (incf i ,(* 4 width)))
+         (loop while (<= (+ i ,width) end)
+               do ,(%eol-tally width 0)
+                  (incf i ,width))))))
+
 (defun simd-count-eol-byte-lines-sap (sap start end byte fold delim)
   "Count the lines in SAP[START..END), which are ended by DELIM, and those that
 end with BYTE.  FOLD is true if BYTE may be in the other case, and then BYTE is
@@ -1663,33 +1700,7 @@ a lowercase letter.  Return the ones that do and all."
     (declare (type fixnum i matched all)
              (type bit prev)
              (type (unsigned-byte 8) fold-bit))
-    #.(let ((width (regex-simd-width 1)))
-        (when (plusp width)
-          `(let ((delim-v (%broadcast-8 delim))
-                 (target (%broadcast-8 byte))
-                 (fold-v (%broadcast-8 fold-bit)))
-             (macrolet ((tally (offset)
-                          `(let* ((v (%load-8 sap (+ i ,offset)))
-                                  (nl (the (unsigned-byte ,',width)
-                                           (%mask-8= v delim-v)))
-                                  (hit (the (unsigned-byte ,',width)
-                                            (%mask-8= (%or-8 v fold-v) target))))
-                             (incf all (fpopcount nl))
-                             (incf matched
-                                   (fpopcount
-                                    (logand nl (logior (ldb (byte ,',width 0)
-                                                            (ash hit 1))
-                                                       prev))))
-                             (setf prev (ash hit ,',(- 1 width))))))
-               (loop while (<= (+ i ,(* 4 width)) end)
-                     do (tally 0)
-                        (tally ,width)
-                        (tally ,(* 2 width))
-                        (tally ,(* 3 width))
-                        (incf i ,(* 4 width)))
-               (loop while (<= (+ i ,width) end)
-                     do (tally 0)
-                        (incf i ,width))))))
+    (%count-eol-vectors)
     (loop while (< i end)
           do (let ((b (sb-sys:sap-ref-8 sap i)))
                (cond ((= b delim)
