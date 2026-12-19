@@ -55,6 +55,8 @@
 
 (in-package #:cons-re)
 
+(declaim (optimize (speed 3) (safety 1)))
+
 ;;; Each table holds the codes where its class begins and ends, in turn, so a
 ;;; character is in the class if an odd number of them are at or below it.
 \(sb-ext:defglobal **class-bounds**
