@@ -60,7 +60,7 @@ shorter than three bytes")
              (< (aref a at) (aref b at))))))
 
 (defun %fat-by-first (literals case-fold)
-  "LITERALS grouped by first byte, capitals too when ignoring case."
+  "LITERALS grouped by first byte. With CASE-FOLD ignore the casing."
   (let ((by-first (make-array 256 :initial-element nil)))
     (dolist (literal literals)
       (declare (type ub8-vector literal))
