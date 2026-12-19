@@ -165,8 +165,7 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
 
 (defun rp-group-open-p (parser regnum)
   (declare (type fixnum regnum))
-  (loop for frame in (rp-open-groups parser)
-        thereis (eql (first frame) regnum)))
+  (and (assoc regnum (rp-open-groups parser)) t))
 
 ;;; Anchors (^ and $)
 
@@ -512,10 +511,7 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
         (end (rp-end parser)))
     (flet ((hex-val (c)
              (declare (type (unsigned-byte 32) c))
-             (cond ((<= 48 c 57) (- c 48))
-                   ((<= 65 c 70) (- c 55))
-                   ((<= 97 c 102) (- c 87))
-                   (t nil))))
+             (and (< c 128) (digit-char-p (code-char c) 16))))
       (let ((d0 (and (< pos end) (hex-val (rp-ref parser pos)))))
         (unless d0
           (return-from parse-hex-escape (rp-literal parser 120)))
