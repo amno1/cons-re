@@ -80,12 +80,12 @@ When UTF8-P is nil or CODE < 128, emits one byte (low 8 bits)."
     (dolist (code codes)
       (dolist (b (code-to-utf8-bytes code utf8-p))
         (push b bytes)))
-    (let* ((list (nreverse bytes))
-           (vec (make-array (length list) :element-type '(unsigned-byte 8))))
-      (loop for b in list
-            for i of-type fixnum from 0
-            do (setf (aref vec i) b))
-      vec)))
+    (loop with list = (nreverse bytes)
+          with vec = (make-array (length list) :element-type '(unsigned-byte 8))
+          for b in list
+          for i of-type fixnum from 0
+          do (setf (aref vec i) b)
+          finally (return vec))))
 
 (declaim (inline utf8-cont-p utf8-decode-sap))
 (defun utf8-cont-p (byte)

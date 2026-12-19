@@ -138,15 +138,15 @@ at a known byte offset, or NIL."
   "Return the codes of the longest fixed string in ITEMS, or nil.
 
 ITEMS are the nodes that the pattern matches in sequence."
-  (let ((best '()))
-    (loop while items
-          do (if (char-item-p (first items))
-                 (let ((codes (loop while (and items (char-item-p (first items)))
-                                    collect (second (pop items)))))
-                   (when (> (length codes) (length best))
-                     (setf best codes)))
-                 (pop items)))
-    best))
+  (loop with best = '()
+        while items
+        do (if (char-item-p (first items))
+               (let ((codes (loop while (and items (char-item-p (first items)))
+                                  collect (second (pop items)))))
+                 (when (> (length codes) (length best))
+                   (setf best codes)))
+               (pop items))
+        finally (return best)))
 
 ;;; Teddy multi-literal prefilter for :alt
 
@@ -289,14 +289,14 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
   (declare (type fixnum class))
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set 0))
-    (loop for code below 128
-          for of-class = (if (= class +sword+)
-                             (word-code-p code utf8)
-                             (space-code-p code utf8))
-          when (if negated (not of-class) of-class)
-            do (setf set (logior set (ash 1 code))))
-    (values set (or utf8 negated) nil)))
+  (loop with set = 0
+        for code below 128
+        for of-class = (if (= class +sword+)
+                           (word-code-p code utf8)
+                           (space-code-p code utf8))
+        when (if negated (not of-class) of-class)
+          do (setf set (logior set (ash 1 code)))
+        finally (return (values set (or utf8 negated) nil))))
 
 (defun seq-first-set (nodes case-fold utf8)
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.

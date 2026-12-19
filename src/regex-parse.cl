@@ -54,15 +54,15 @@
     (ub8-vector
      (if utf8-p
          (sb-sys:with-pinned-objects (pattern)
-           (let ((sap (sb-sys:vector-sap pattern))
-                 (len (length pattern))
-                 (pos 0)
-                 (out nil))
-             (loop while (< pos len)
-                   do (multiple-value-bind (cp next) (utf8-decode-sap sap pos len)
-                        (push cp out)
-                        (setf pos next)))
-             (coerce (nreverse out) 'u32-vector)))
+           (loop with sap = (sb-sys:vector-sap pattern)
+                 with len = (length pattern)
+                 with pos of-type fixnum = 0
+                 with out = nil
+                 while (< pos len)
+                 do (multiple-value-bind (cp next) (utf8-decode-sap sap pos len)
+                      (push cp out)
+                      (setf pos next))
+                 finally (return (coerce (nreverse out) 'u32-vector))))
          (let ((codes (make-array (length pattern)
                                   :element-type '(unsigned-byte 32))))
            (dotimes (i (length pattern) codes)

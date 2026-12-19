@@ -148,18 +148,17 @@ number of extra words of an opcode."
   "True if the character CODE, not ASCII, is in CLASS, by binary search."
   (declare (type (unsigned-byte 21) code)
            (type (integer 0 11) class))
-  (let* ((bounds (svref **class-bounds** class))
-         (low 0)
-         (high (length bounds)))
-    (declare (type (simple-array (unsigned-byte 32) (*)) bounds)
-             (type fixnum low high))
-    ;; LOW ends as the number of bounds at or below CODE
-    (loop while (< low high)
-          do (let ((middle (ash (+ low high) -1)))
-               (if (<= (aref bounds middle) code)
-                   (setf low (1+ middle))
-                   (setf high middle))))
-    (oddp low)))
+  ;; LOW ends as the number of bounds at or below CODE
+  (loop with bounds of-type (simple-array (unsigned-byte 32) (*))
+          = (svref **class-bounds** class)
+        with low of-type fixnum = 0
+        with high of-type fixnum = (length bounds)
+        for middle of-type fixnum = (ash (+ low high) -1)
+        while (< low high)
+        do (if (<= (aref bounds middle) code)
+               (setf low (1+ middle))
+               (setf high middle))
+        finally (return (oddp low))))
 
 (declaim (type simple-vector *class-pages*))
 (defvar *class-pages* (make-array (* +table-classes+ 256) :initial-element nil)

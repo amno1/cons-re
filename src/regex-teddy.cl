@@ -182,15 +182,15 @@ has those of two to four bytes for one half, then for the other."
                            for high in highs
                            collect `(%lookup-8 ,low ,high
                                                ,low-table ,high-table)))))
-      (let ((form `(%nonzero-mask-8
-                    (%or-8 ,(half (subseq tables 0 (* 2 bytes)))
-                           ,(half (subseq tables (* 2 bytes)))))))
-        (loop for i from (1- bytes) downto 0
-              do (setf form `(%with-nibbles (,(nth i lows) ,(nth i highs)
-                                             (%load-8 ,sap (+ ,at ,i))
-                                             ,nibble)
-                               ,form)))
-        form))))
+      (loop with form = `(%nonzero-mask-8
+                          (%or-8 ,(half (subseq tables 0 (* 2 bytes)))
+                                 ,(half (subseq tables (* 2 bytes)))))
+            for i from (1- bytes) downto 0
+            do (setf form `(%with-nibbles (,(nth i lows) ,(nth i highs)
+                                           (%load-8 ,sap (+ ,at ,i))
+                                           ,nibble)
+                             ,form))
+            finally (return form)))))
 
 (defmacro %with-fat-tables ((fat nibble names) &body body)
   "Run BODY with the halves of the tables of FAT loaded into NAMES."

@@ -557,16 +557,16 @@
                (emit-node builder (pop nodes)))))
 
 (defun emit-alternatives (builder alternatives)
-  (let ((exit (make-label)))
-    (loop for (alternative . more) on alternatives
-          do (if more
-                 (let ((next (make-label)))
-                   (emit-jump builder +re-on-failure-jump+ next)
-                   (emit-node builder alternative)
-                   (emit-jump builder +re-jump+ exit)
-                   (place-label builder next))
-                 (emit-node builder alternative)))
-    (place-label builder exit)))
+  (loop with exit = (make-label)
+        for (alternative . more) on alternatives
+        do (if more
+               (let ((next (make-label)))
+                 (emit-jump builder +re-on-failure-jump+ next)
+                 (emit-node builder alternative)
+                 (emit-jump builder +re-jump+ exit)
+                 (place-label builder next))
+               (emit-node builder alternative))
+        finally (return (place-label builder exit))))
 
 (defun emit-group (builder number body)
   (declare (type fixnum number))
