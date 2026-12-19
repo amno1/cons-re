@@ -27,8 +27,8 @@
   "Number of strings Fat Teddy takes.")
 
 (defconstant +fat-teddy-long+ 100
-  "Number of strings longer than two bytes, which decides whether to use the automaton
-or Fat Teddy.")
+  "Number of strings longer than two bytes, which decides whether to use the
+automaton or Fat Teddy.")
 
 (defstruct (fat-teddy (:conc-name fat-) (:constructor %make-fat)
                       (:copier nil) (:predicate nil))
