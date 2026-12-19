@@ -1333,6 +1333,44 @@ The string is looked for, and the run is followed back from it."
           kind (if (eq kind :ascii-lut) (pf-lut-wide pf) (pf-lit pf))
           sap low to forward))))))
 
+;; The vector part of the transliteration is written by the function below,
+;; when it is compiled.  PACKAGE-NAME is the package of the vectors, which is
+;; there only if the build has them.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %translit-vectors (package-name width)
+    "The code that transliterates the vectors of WIDTH bytes of SRC-SAP from I
+on, or nil if there is no such package."
+    (declare (type (integer 1 64) width))
+    (let ((package (find-package package-name)))
+      (when package
+        (flet ((operation (suffix)
+                 (find-symbol (format nil "U8.~D~A" width suffix) package)))
+          (let ((broadcast (operation "-BROADCAST"))
+                (sap-ref (operation "-SAP-REF"))
+                (in-span (operation "<="))
+                (subtract (operation "-"))
+                (add (operation "+"))
+                (select (operation "-IF")))
+            `(when (>= (- end start) ,width)
+               (loop with lo-v = (,broadcast lo)
+                     with span-v = (,broadcast span)
+                     with delta-v = (,broadcast delta)
+                     while (<= (+ i ,width) end)
+                     do (let* ((v (,sap-ref src-sap i))
+                               (m (,in-span (,subtract v lo-v) span-v)))
+                          (setf (,sap-ref dst-sap j)
+                                (,select m (,add v delta-v) v)))
+                        (incf i ,width)
+                        (incf j ,width)))))))))
+
+(defmacro %translit-u8-vectors ()
+  "Transliterate the vectors of SRC-SAP into DST-SAP from I on, if the build
+has vectors."
+  (case (regex-simd-width 1)
+    (64 (%translit-vectors "SB-SIMD-AVX512BW" 64))
+    (32 (%translit-vectors "SB-SIMD-AVX2" 32))))
+
 (defun simd-translit-range-sap (src-sap dst-sap start end lo span delta)
   "Transliterate SRC-SAP[START..END) into DST-SAP[0..END-START), adding DELTA
 (mod 256) to bytes B where (B - LO) mod 256 <= SPAN."
@@ -1343,38 +1381,7 @@ The string is looked for, and the run is followed back from it."
   (let ((i start)
         (j 0))
     (declare (type fixnum i j))
-    #.(cl:cond
-        ((simd-backend-p "avx512")
-         #+cons-re-avx512bw
-         '(when (>= (- end start) 64)
-            (loop with zlo = (avx512bw:u8.64-broadcast lo)
-                  with zsp = (avx512bw:u8.64-broadcast span)
-                  with zdl = (avx512bw:u8.64-broadcast delta)
-                  while (<= (+ i 64) end)
-                  do (let* ((v (avx512bw:u8.64-sap-ref src-sap i))
-                            (m (avx512bw:u8.64<= (avx512bw:u8.64- v zlo) zsp)))
-                       (setf (avx512bw:u8.64-sap-ref dst-sap j)
-                             (avx512bw:u8.64-if m (avx512bw:u8.64+ v zdl) v)))
-                     (incf i 64)
-                     (incf j 64)))
-         #-cons-re-avx512bw
-         nil)
-        ((simd-backend-p "avx2")
-         #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-         '(when (>= (- end start) 32)
-            (loop with wlo = (avx2:u8.32-broadcast lo)
-                  with wsp = (avx2:u8.32-broadcast span)
-                  with wdl = (avx2:u8.32-broadcast delta)
-                  while (<= (+ i 32) end)
-                  do (let* ((v (avx2:u8.32-sap-ref src-sap i))
-                            (m (avx2:u8.32<= (avx2:u8.32- v wlo) wsp)))
-                       (setf (avx2:u8.32-sap-ref dst-sap j)
-                             (avx2:u8.32-if m (avx2:u8.32+ v wdl) v)))
-                     (incf i 32)
-                     (incf j 32)))
-         #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-         nil)
-        (t nil))
+    (%translit-u8-vectors)
     (loop while (< i end)
           do (let ((b (sb-sys:sap-ref-8 src-sap i)))
                (setf (sb-sys:sap-ref-8 dst-sap j)
@@ -1882,7 +1889,7 @@ CHARSET-RUN CR in a row, and all of them.  Return both.")
 
 (defun %set-run-counter (regexp delim)
   "A CHARSET-RUN, and a count from 2 to 8, if REGEXP matches a line that has
-that many bytes of the run in a row, as [0-9]{4} does.  Else nil."
+<that many bytes of the run in a row, as [0-9]{4} does.  Else nil."
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) delim))
   (let ((items (ast-flat-items (re-ast regexp))))
