@@ -16,10 +16,17 @@
 
 ;;; Commentary:
 
-;; Zero-consing VM matching directly on raw `sb-sys:system-area-pointer'
-;; ranges (mmap chunks or pinned UB8-VECTORs).  Supports both C-locale
-;; single-byte mode and UTF-8 multi-byte mode, with vectorized skip-anychar
-;; and ASCII skip-charset execution.
+;; A backtracking matcher that runs the instructions regex-compile.cl made
+;; from a regexp.  The opcodes are those of GNU's regex, with a few more.
+;;
+;; It reads bytes straight from memory, either a range that a
+;; `sb-sys:system-area-pointer' points at, or a byte vector kept in place
+;; meanwhile, and it does not allocate while it runs.  It can read single
+;; bytes or UTF-8.
+;;
+;; On x86-64 a regexp that the JIT could compile runs as machine code, and
+;; this VM runs only when there is none, or when the machine code runs out
+;; of stack.  The VM is also what defines what a regexp means.
 
 ;;; Code:
 
@@ -35,9 +42,11 @@
 ;; negative number means depends on the function:
 ;;
 ;;   %MATCH-IN-SAP-RAW  -1 means no match.  -(p + 3) means no match, and that
-;;                      the JIT found that a match cannot begin before p.  The
-;;                      JIT's -2, for running out of stack, is handled inside
-;;                      it and never gets out.
+;;                      the JIT found that no match begins at p or before it.
+;;                      That is when the regexp starts with a run such as
+;;                      [a-z]+, and p is where the run ended.  The JIT's -2,
+;;                      for running out of stack, is handled inside it and
+;;                      never gets out.
 ;;   %MATCH-SAP         -1 means no match.
 ;;   SAP-PREV-CODEPOINT -1 means the bytes before POS are not a UTF-8
 ;;                      character.
@@ -45,8 +54,13 @@
 ;; The functions that other code calls return NIL instead.  SEARCH-SAP,
 ;; SEARCH-UB8, MATCH-SAP and MATCH-UB8 are those.
 
+;; The stack of choices starts with this many cells, on the real stack.
 (defconstant +vm-stack-size+ 256)
+;; It doubles when it is full, but past this many cells it is an error.
 (defconstant +vm-stack-limit+ (ash 1 24))
+;; The counters are on the real stack if there are no more than this many of
+;; them, else in a vector that is allocated.  The registers of the best match
+;; of a POSIX search are the same, with the second number.
 (defconstant +vm-small-counters+ 16)
 (defconstant +vm-small-registers+ 32)
 
@@ -55,6 +69,8 @@
 (defconstant +vm-frame-counter+ 2)
 
 (defmacro re-case (op &body clauses)
+  "Like CASE on the opcode OP, but the keys are opcode names, such as
+EXACTN, for the constants +RE-EXACTN+ and so on."
   (flet ((number-of (name)
            (declare (type symbol name))
            (symbol-value
@@ -71,6 +87,8 @@
 ;;; Charset & word matching helpers
 
 (defun charset-ranges-member (ranges code)
+  "True if CODE is in one of RANGES, which hold the low and high end of each
+range in turn, in order.  It is a binary search."
   (declare (type fixnum-vector ranges)
            (type fixnum code)
            (optimize (speed 3) (safety 0)))
@@ -84,12 +102,15 @@
 
 (declaim (inline vm-ascii-in-charset-p))
 (defun vm-ascii-in-charset-p (charset code)
+  "True if the ASCII character CODE is in CHARSET, not looking at negation."
   (declare (type re-charset charset)
            (type fixnum code)
            (optimize (speed 3) (safety 0)))
   (charset-ascii-bit-p charset code))
 
 (defun vm-non-ascii-in-charset-p (charset code original case-fold utf8)
+  "True if a character that is not ASCII is in CHARSET, not looking at
+negation.  ORIGINAL is the character, and CODE is it ignoring case."
   (declare (type re-charset charset)
            (type fixnum code original)
            (optimize (speed 3) (safety 1)))
@@ -107,6 +128,8 @@
 
 (declaim (inline vm-charset-matches))
 (defun vm-charset-matches (charset code original case-fold utf8)
+  "True if CHARSET takes a character.  ORIGINAL is the character, and CODE is
+it ignoring case."
   (declare (type re-charset charset)
            (type fixnum code original)
            (optimize (speed 3) (safety 0)))
@@ -117,7 +140,7 @@
         (not inside)
         inside)))
 
-;;; UTF-8 backward char lookup (for \b, \<, \> at POS > BEG)
+;;; The character before a position, for \b, \< and \> where POS is after BEG
 
 (defun sap-prev-codepoint (sap pos beg utf8)
   "Return the character code immediately preceding POS (>= BEG) in SAP, or -1
@@ -149,6 +172,35 @@ if it is not a UTF-8 character."
 that is not UTF-8."
   (declare (type fixnum code))
   (or (< code 0) (word-code-p code utf8)))
+
+;;; How a match runs
+;;
+;; PC is the instruction that runs next, and POS is where in the text the
+;; match is.  Most instructions read something at POS, move POS on, and go on
+;; to the next instruction, or fail if what they read is not what they want.
+;;
+;; An instruction that can go on in two ways, such as the start of a loop or
+;; of an alternative, takes the first way and leaves the other on the stack as
+;; a choice: the instruction to go on at, and the position to go on from.
+;; When something fails, the matcher takes the newest choice off the stack
+;; and goes on from there.  That is backtracking.  The match is a failure if
+;; the stack is empty.
+;;
+;; The registers hold where each group begins and ends, and the counters hold
+;; how many times a repeat has run.  When an instruction changes one of them
+;; and there is a choice to go back to, the old value goes on the stack too, so
+;; that backtracking can put it back.  With no choice there is nothing to
+;; undo.
+;;
+;; The stack is a vector of fixnums that holds three kinds of frames, which
+;; are told apart by their last cell:
+;;
+;;   choice    the previous choice, position, instruction, +VM-FRAME-CHOICE+
+;;   register  old start, old end, register number, +VM-FRAME-REGISTER+
+;;   counter   old value, counter number, +VM-FRAME-COUNTER+
+;;
+;; CHOICE is where the newest choice frame begins, or -1 if there is none.
+;; The first cell of a choice frame leads to the one before it.
 
 ;;; VM state & stack macros
 
@@ -197,6 +249,9 @@ be told apart by instruction and position."
          (fresh-memo))))
 
 (defmacro with-vm-state (&body body)
+  "Bind the variables of one match.  It is used inside a function that has
+REGEXP, START, BEG, END, STOP and REGISTERS as arguments.  BEG and END are the
+edges of the text that ^ and $ see, and nothing is read at or after STOP."
   `(let* ((ops (re-ops regexp))
           (consts (re-consts regexp))
           (case-fold (re-case-fold regexp))
@@ -217,10 +272,13 @@ be told apart by instruction and position."
           (small-registers (make-array +vm-small-registers+ :element-type 'fixnum
                                                             :initial-element 0))
           (sp 0)
+          ;; where the newest choice frame begins, or -1
           (choice -1)
           (pc 0)
           (pos start)
+          ;; for POSIX, the longest match so far, and where it ends
           (best-end -1)
+          ;; how many times the match has failed, see +VM-MEMO-AFTER+
           (failures 0)
           (memo nil)
           (best-registers nil))
@@ -235,6 +293,7 @@ be told apart by instruction and position."
      ,@body))
 
 (defmacro with-vm-stack (&body body)
+  "Define the functions that change the stack and backtrack."
   `(labels ((reserve (size)
               (declare (type fixnum size))
               (when (> (+ sp size) (length stack))
@@ -349,6 +408,9 @@ UTF-8 is what is read."
   (if utf8 (utf8-valid-end sap from to) to))
 
 (defmacro with-vm-characters (&body body)
+  "Define the functions that read characters at a position.  DECODE-AT returns
+the code of the character and where the next one begins.  A byte that is not
+UTF-8 is a character of its own, with the code -1."
   `(labels ((byte-at (position)
               (declare (type fixnum position))
               (sb-sys:sap-ref-8 sap position))
@@ -379,11 +441,14 @@ UTF-8 is what is read."
      ,@body))
 
 (defmacro with-vm-strings (&body body)
+  "Define LITERAL-END and GROUP-END, which return where a string matched at POS
+ends, or -1 if it does not match."
   `(labels ((literal-end (literal)
               (declare (type ub8-vector literal))
               (let ((length (length literal)))
                 (declare (type fixnum length))
                 (cond
+                  ;; Compare eight bytes at a time, then four, then one.
                   ((not case-fold)
                    (when (> (+ pos length) stop)
                      (return-from literal-end -1))
@@ -407,6 +472,8 @@ UTF-8 is what is read."
                                   (return-from literal-end -1))
                                 (incf i))
                        (+ pos length))))
+                  ;; The literal is all ASCII, and kept in lower case, so
+                  ;; the text is brought to lower case byte by byte.
                   ((or (not utf8) (every (lambda (b) (< b 128)) literal))
                    (when (> (+ pos length) stop)
                      (return-from literal-end -1))
@@ -415,7 +482,9 @@ UTF-8 is what is read."
                                 (aref literal i))
                        (return-from literal-end -1))))
                   (t
-                   ;; Non-ASCII /I literal: decode UTF-8 codepoints and fold both sides.
+                   ;; The literal has a character that is not ASCII.  That
+                   ;; may take other bytes in the other case, so we read
+                   ;; characters and compare them in lower case.
                    (sb-sys:with-pinned-objects (literal)
                      (loop with lit-sap = (sb-sys:vector-sap literal)
                            with li of-type fixnum = 0
@@ -445,6 +514,8 @@ UTF-8 is what is read."
                                         (setf li next-li
                                               si next-si)))))
                            finally (return si)))))))
+            ;; A back-reference: the text has to be what group NUMBER
+            ;; matched.  A group that has not matched fails.
             (group-end (number)
               (declare (type fixnum number))
               (let* ((first (aref registers (* 2 number)))
@@ -485,6 +556,7 @@ UTF-8 is what is read."
      ,@body))
 
 (defmacro with-vm-conditions (&body body)
+  "Define the tests of the assertions, such as ^ and \\b, at POS."
   `(labels ((word-before-p ()
               (word-or-invalid-p (sap-prev-codepoint sap pos beg utf8) utf8))
             (word-here-p ()
@@ -511,7 +583,10 @@ UTF-8 is what is read."
      ,@body))
 
 (defmacro with-vm-results (&body body)
-  `(labels ((finish (last)
+  "Define what happens when the match ends, and the test of a counted loop."
+  `(labels (;; Set the first two registers to the whole match, and forget a
+            ;; group that has only a start or only an end.
+            (finish (last)
               (declare (type fixnum last))
               (setf (aref registers 0) start
                     (aref registers 1) last)
@@ -521,9 +596,11 @@ UTF-8 is what is read."
                          (setf (aref registers (* 2 i)) -1
                                (aref registers (1+ (* 2 i))) -1)))
               last)
+            ;; Give back the longest match that was kept.
             (best ()
               (replace registers best-registers :end2 register-count)
               (finish best-end))
+            ;; Remember this match if it is longer than the others so far.
             (keep-if-longest ()
               (when (> pos best-end)
                 (setf best-end pos
@@ -533,6 +610,12 @@ UTF-8 is what is read."
                               small-registers
                               (make-array register-count :element-type 'fixnum))))
                 (replace best-registers registers :end1 register-count)))
+            ;; The match reached the end of the regexp.  Return where it ends,
+            ;; or nil if the matcher is to go on looking.  Normally the first
+            ;; match found is the one.  For POSIX the longest is, so a match
+            ;; is kept and the other choices are tried, unless it reaches
+            ;; STOP, as no match is longer.  When no choice is left the
+            ;; longest of the kept ones is returned.
             (match-end-here ()
               (cond ((or (not posix) (= pos stop))
                      (finish pos))
@@ -543,6 +626,11 @@ UTF-8 is what is read."
                      (best))
                     (t
                      (finish pos))))
+            ;; Where a counted loop goes on, such as for a{2,5}.  Into the
+            ;; body if it has run fewer than the least number of times.  Out
+            ;; if it has run the most, or if the last round read nothing.
+            ;; Else it may do either: go into the body, and leave the exit
+            ;; as a choice.
             (counter-loop-target (number)
               (declare (type fixnum number))
               (let ((count (aref counters number))
@@ -558,6 +646,8 @@ UTF-8 is what is read."
      ,@body))
 
 (defmacro vm-dispatch ()
+  "Run the instructions from PC until the match ends.  Return where it ends,
+or -1.  The tag NEXT runs the next instruction, and the tag FAIL backtracks."
   `(block match
      (macrolet ((require-that (test)
                   `(progn (unless ,test (go fail))
@@ -576,19 +666,24 @@ UTF-8 is what is read."
             (declare (type fixnum op operand))
             (re-case op
               (no-op (incf pc))
+              ;; The end of the regexp.
               (succeed
                (let ((last (match-end-here)))
                  (if last
                      (return-from match last)
                      (go fail))))
+              ;; A string, which is in the constants.
               (exactn (take-to (literal-end (svref consts operand))))
+              ;; A back-reference to the group OPERAND.
               (duplicate (take-to (group-end operand)))
+              ;; Any one character.
               (anychar
                (when (>= pos stop) (go fail))
                (multiple-value-bind (cp next-pos) (decode-at pos)
                  (when (< cp 0) (go fail))
                  (setf pos next-pos))
                (incf pc))
+              ;; One character of the set that is in the constants.
               (charset
                (when (>= pos stop) (go fail))
                (let ((charset (svref consts operand)))
@@ -599,6 +694,8 @@ UTF-8 is what is read."
                        (go fail)))
                    (setf pos next-pos)
                    (incf pc))))
+              ;; One character in the syntax class OPERAND, such as \w, or
+              ;; one that is not, for NOTSYNTAXSPEC.
               (syntaxspec
                (when (>= pos stop) (go fail))
                (multiple-value-bind (cp next-pos) (decode-at pos)
@@ -611,11 +708,19 @@ UTF-8 is what is read."
                  (when (or (< cp 0) (syntax-match-p operand cp)) (go fail))
                  (setf pos next-pos)
                  (incf pc)))
-              ;; Anychar consumes to STOP (delimiter already excluded).
+              ;; The four skip instructions take as many characters as they
+              ;; can in one go, and leave no choice behind.  They replace a
+              ;; loop over one character, such as .* or [a-z]*, where what
+              ;; follows the loop can never start with a character the loop
+              ;; could take, so giving characters back could not help.
+              ;;
+              ;; This is .*, which reads up to STOP.
               (skip-anychar
                (setf pos (if utf8 (utf8-valid-end sap pos stop) stop))
                (incf pc))
-              ;; Vectorized skip-charset when ASCII-accelerable, else scalar UTF-8/byte loop
+              ;; A set.  It looks for the first byte that is not in it with
+              ;; SIMD, when the set is of a kind that can be done that way,
+              ;; and else character by character.
               (skip-charset
                (let* ((charset (the re-charset (svref consts operand)))
                       (kind (cs-skip-kind charset)))
@@ -647,6 +752,9 @@ UTF-8 is what is read."
                                      (return)))
                                  (setf pos next-pos)))))))
                (incf pc))
+              ;; A syntax class, or what is not in it for SKIP-NOTSYNTAX.
+              ;; SIMD finds the first ASCII byte outside of it, or the first
+              ;; byte that is not ASCII, which has to be looked at.
               (skip-syntax
                (when (< pos stop)
                  (let* ((lut (if (= operand +sword+) *word-stop-lut-wide* *space-stop-lut-wide*))
@@ -675,6 +783,7 @@ UTF-8 is what is read."
                          (declare (type fixnum hit))
                          (setf pos (if (< hit 0) stop hit))))))
                (incf pc))
+              ;; The start and end of the group OPERAND.
               (start-memory
                (save-register operand)
                (setf (aref registers (* 2 operand)) pos)
@@ -682,6 +791,7 @@ UTF-8 is what is read."
               (stop-memory
                (setf (aref registers (1+ (* 2 operand))) pos)
                (incf pc))
+              ;; Assertions.  They read nothing, and fail if they do not hold.
               (begline (require-that (line-start-p)))
               (endline (require-that (line-end-p)))
               (begbuf (require-that (= pos beg)))
@@ -690,12 +800,20 @@ UTF-8 is what is read."
               (notwordbound (require-that (not (word-boundary-p))))
               (wordbeg (require-that (word-start-p)))
               (wordend (require-that (word-end-p)))
+              ;; Go to the instruction OPERAND after this one.
               (jump (incf pc operand))
+              ;; Go on with the next instruction, and leave the instruction
+              ;; OPERAND after this one as a choice.  This is how an
+              ;; alternative or a ? is run.
               (on-failure-jump
                (when (and memo (triedp))
                  (go fail))
                (push-choice pc pos)
                (incf pc))
+              ;; The same, for the start of a loop whose body may read
+              ;; nothing.  If this instruction already made a choice at this
+              ;; position, the loop has gone round without reading anything,
+              ;; and it leaves by jumping instead of going round again.
               (on-failure-jump-loop
                (cond ((loop-found-p pc)
                       (incf pc operand))
@@ -710,6 +828,9 @@ UTF-8 is what is read."
                    (go fail))
                  (push-choice pc pos))
                (incf pc))
+              ;; A counted loop such as a{2,5}.  A counter is set to zero,
+              ;; and goes up by one in each round.  COUNTER-LOOP decides
+              ;; whether to run another round.
               (counter-reset
                (save-counter operand)
                (setf (aref counters operand) 0)
@@ -722,6 +843,8 @@ UTF-8 is what is read."
                (incf pc (re-signed-32 (aref ops (+ pc 1))))))
             (go next))
         fail
+          ;; Backtrack.  There is a match to give back if the POSIX search
+          ;; has kept one.
           (when (= (incf failures) +vm-memo-after+)
             (setf memo (make-choice-memo regexp)))
           (if (backtrack)
@@ -729,6 +852,7 @@ UTF-8 is what is read."
               (return-from match (if best-registers (best) -1)))))))
 
 (defmacro vm-body ()
+  "Run one match, where the macros above bind the variables and the functions."
   `(with-vm-state
      (with-vm-stack
        (with-vm-characters
@@ -741,8 +865,10 @@ UTF-8 is what is read."
 
 (declaim (inline %match-in-sap-raw))
 (defun %match-in-sap-raw (regexp sap start beg end stop registers)
-  "Raw match entry: returns match-end >= 0, -1 on miss, or -(fail-pos + 3) <= -3
-when JIT fail-skip identifies fail-pos past a leading disjoint [cs]+ run."
+  "Match REGEXP at START in SAP[BEG..END), bounded by STOP.  Return where the
+match ends, -1 if there is none, or -(P + 3) if the JIT has found that there
+is none, and that none begins at P or before it either.  The machine code of
+the JIT runs the match if there is any, else the VM."
   (declare (type compiled-regexp regexp)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start beg end stop)
@@ -787,6 +913,9 @@ match ends, or nil if there is none."
 
 (declaim (inline fastmap-has-p))
 (defun fastmap-has-p (code lo hi others case-fold utf8)
+  "True if a match may begin with the character CODE.  LO and HI have a bit
+for each ASCII code, from 0 and from 64, and OTHERS says whether a character
+that is not ASCII may."
   (declare (type fixnum code)
            (type (unsigned-byte 64) lo hi)
            (optimize (speed 3) (safety 0)))
@@ -901,8 +1030,9 @@ its character, as no match begins within one."
       (%past-run run sap position stop)))
 
 (defun search-sap (regexp sap start limit beg end stop registers)
-  "Search SAP for REGEXP starting at START up to LIMIT (inclusive/exclusive as
-with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
+  "Search SAP for a match of REGEXP, trying the positions from START to LIMIT,
+and going backwards if LIMIT is before START.  Return where the match starts,
+or nil if there is none.  BEG, END, STOP and REGISTERS are as for MATCH-SAP."
   (declare (type compiled-regexp regexp)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start limit beg end stop)
@@ -919,6 +1049,10 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
          (*kept-stack* (list #()))
          (*kept-memo* (cons nil -1)))
     (declare (dynamic-extent *kept-stack* *kept-memo*))
+    ;; Two ways to find the positions worth trying.  If the regexp has a
+    ;; string, or a few, that a match begins with or contains, a SIMD search
+    ;; for it gives the positions.  Otherwise a table of the characters a
+    ;; match can begin with rules out the rest.
     (if (not (eq kind :none))
         (let ((position start))
           (declare (type fixnum position))
@@ -933,6 +1067,9 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
                 (declare (type fixnum m))
                 (when (>= m 0)
                   (return candidate))
+                ;; Where to go on.  Backwards, one before.  Forwards, after the
+                ;; run that the JIT found, or else after the character, or
+                ;; the run of bytes the regexp starts with.
                 (setf position (cond ((not forward) (1- candidate))
                                      ((<= m -3) (- -2 m))
                                      (t (%next-start run sap utf8
