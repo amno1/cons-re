@@ -283,6 +283,163 @@ letter when ignoring case: s and the long s, and i and the dotless i.")
         ((< code 128)     (list code))
         (t nil)))
 
+;;; ASCII sets
+;;
+;; A set of ASCII codes is two 64 bit words in an array: LO has a bit for
+;; each code below 64, and HI has a bit for each of the others.  Words of
+;; that size stay in registers, so the sets are cheaper than one integer of
+;; 128 bits, which is a bignum.
+
+(deftype ascii-set () '(simple-array (unsigned-byte 64) (2)))
+
+(declaim (inline make-ascii-set ascii-set-lo ascii-set-hi ascii-set-of
+                 ascii-set-add ascii-set-remove ascii-set-member-p
+                 ascii-set-union
+                 ascii-set-intersection ascii-set-difference
+                 ascii-set-with ascii-set-without
+                 ascii-set-complement ascii-set-count ascii-set-empty-p
+                 ascii-set= ascii-set-first ascii-set-last))
+
+(defun make-ascii-set (&optional (lo 0) (hi 0))
+  "Return a new set of ASCII codes with the bits LO for the codes below 64
+and HI for the others."
+  (declare (type (unsigned-byte 64) lo hi))
+  (let ((set (make-array 2 :element-type '(unsigned-byte 64))))
+    (setf (aref set 0) lo
+          (aref set 1) hi)
+    set))
+
+(defun ascii-set-lo (set)
+  "Return the bits of the codes below 64 in SET."
+  (declare (type ascii-set set))
+  ;; The copy that is not inline has to box its result.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (aref set 0))
+
+(defun ascii-set-hi (set)
+  "Return the bits of the codes from 64 on in SET."
+  (declare (type ascii-set set))
+  ;; The copy that is not inline has to box its result.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (aref set 1))
+
+(defun ascii-set-of (code)
+  "Return a new set that has only the ASCII character CODE."
+  (declare (type (integer 0 127) code))
+  (if (< code 64)
+      (make-ascii-set (ash 1 code) 0)
+      (make-ascii-set 0 (ash 1 (- code 64)))))
+
+(defun ascii-set-add (set code)
+  "Put the ASCII character CODE in SET, and return SET."
+  (declare (type ascii-set set)
+           (type (integer 0 127) code))
+  (if (< code 64)
+      (setf (aref set 0) (logior (aref set 0) (ash 1 code)))
+      (setf (aref set 1) (logior (aref set 1) (ash 1 (- code 64)))))
+  set)
+
+(defun ascii-set-remove (set code)
+  "Take the ASCII character CODE out of SET, and return SET."
+  (declare (type ascii-set set)
+           (type (integer 0 127) code))
+  (if (< code 64)
+      (setf (aref set 0) (logandc2 (aref set 0) (ash 1 code)))
+      (setf (aref set 1) (logandc2 (aref set 1) (ash 1 (- code 64)))))
+  set)
+
+(defun ascii-set-member-p (set byte)
+  "True if BYTE is in SET.  A byte above 127 never is."
+  (declare (type ascii-set set)
+           (type (unsigned-byte 8) byte))
+  (cond ((< byte 64) (logbitp byte (aref set 0)))
+        ((< byte 128) (logbitp (- byte 64) (aref set 1)))
+        (t nil)))
+
+(defun ascii-set-with (set byte)
+  "Return a new set of SET and BYTE.  A byte above 127 is left out."
+  (declare (type ascii-set set)
+           (type (unsigned-byte 8) byte))
+  (let ((new (make-ascii-set (aref set 0) (aref set 1))))
+    (if (< byte 128)
+        (ascii-set-add new byte)
+        new)))
+
+(defun ascii-set-without (set byte)
+  "Return a new set of SET without BYTE."
+  (declare (type ascii-set set)
+           (type (unsigned-byte 8) byte))
+  (cond ((< byte 64)
+         (make-ascii-set (logandc2 (aref set 0) (ash 1 byte)) (aref set 1)))
+        ((< byte 128)
+         (make-ascii-set (aref set 0)
+                         (logandc2 (aref set 1) (ash 1 (- byte 64)))))
+        (t
+         (make-ascii-set (aref set 0) (aref set 1)))))
+
+(defun ascii-set-union (a b)
+  "Return a new set of the codes that are in A or in B."
+  (declare (type ascii-set a b))
+  (make-ascii-set (logior (aref a 0) (aref b 0))
+                  (logior (aref a 1) (aref b 1))))
+
+(defun ascii-set-intersection (a b)
+  "Return a new set of the codes that are in both A and B."
+  (declare (type ascii-set a b))
+  (make-ascii-set (logand (aref a 0) (aref b 0))
+                  (logand (aref a 1) (aref b 1))))
+
+(defun ascii-set-difference (a b)
+  "Return a new set of the codes that are in A and not in B."
+  (declare (type ascii-set a b))
+  (make-ascii-set (logandc2 (aref a 0) (aref b 0))
+                  (logandc2 (aref a 1) (aref b 1))))
+
+(defun ascii-set-complement (set)
+  "Return a new set of the ASCII codes that are not in SET."
+  (declare (type ascii-set set))
+  (make-ascii-set (logxor (aref set 0) #xFFFFFFFFFFFFFFFF)
+                  (logxor (aref set 1) #xFFFFFFFFFFFFFFFF)))
+
+(defun ascii-set-count (set)
+  "Return how many codes are in SET."
+  (declare (type ascii-set set))
+  (+ (logcount (aref set 0)) (logcount (aref set 1))))
+
+(defun ascii-set-empty-p (set)
+  "True if no code is in SET."
+  (declare (type ascii-set set))
+  (and (zerop (aref set 0)) (zerop (aref set 1))))
+
+(defun ascii-set= (a b)
+  "True if A and B have the same codes."
+  (declare (type ascii-set a b))
+  (and (= (aref a 0) (aref b 0)) (= (aref a 1) (aref b 1))))
+
+(defun ascii-set-first (set)
+  "Return the least code in SET, or nil if there is none."
+  (declare (type ascii-set set))
+  (let ((lo (aref set 0))
+        (hi (aref set 1)))
+    (cond ((plusp lo)
+           (1- (integer-length (logand lo (ldb (byte 64 0) (- lo))))))
+          ((plusp hi)
+           (+ 63 (integer-length (logand hi (ldb (byte 64 0) (- hi))))))
+          (t nil))))
+
+(defun ascii-set-last (set)
+  "Return the greatest code in SET, or nil if there is none."
+  (declare (type ascii-set set))
+  (let ((lo (aref set 0))
+        (hi (aref set 1)))
+    (cond ((plusp hi) (+ 63 (integer-length hi)))
+          ((plusp lo) (1- (integer-length lo)))
+          (t nil))))
+
+(defun ascii-set-all ()
+  "Return a new set of all the ASCII codes."
+  (make-ascii-set #xFFFFFFFFFFFFFFFF #xFFFFFFFFFFFFFFFF))
+
 ;;; Charsets
 
 (declaim (inline make-re-charset))
