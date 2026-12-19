@@ -1510,40 +1510,47 @@ that is in the set, or with INVERT-P the first that is not."
        ,(%cr-scan-scalar name kind invert-p)
        ,not-found-expr)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %cr-kind-dispatch (kinds body-function)
+    "The code that takes the fields of the charset run CR, and goes to the code
+for its kind.  BODY-FUNCTION gives the code for each of KINDS."
+    (declare (type function body-function))
+    `(let* ((lo0 (cr-lo0 cr))
+            (span0 (cr-span0 cr))
+            (hi0 (+ lo0 span0))
+            (lo1 (cr-lo1 cr))
+            (span1 (cr-span1 cr))
+            (hi1 (+ lo1 span1))
+            (b0 (cr-b0 cr))
+            (b1 (cr-b1 cr))
+            (delim (cr-delim cr))
+            (wide (cr-lut-wide cr)))
+       (declare (type (unsigned-byte 8) lo0 span0 lo1 span1 b0 b1 delim)
+                (type fixnum hi0 hi1)
+                (ignorable lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))
+       (ecase (cr-kind cr)
+         ,@(loop for kind in kinds
+                 collect `(,kind ,(funcall body-function kind)))))))
+
 (defmacro %define-cr-scanner (name invert-p not-found-expr)
   (let ((width (regex-simd-width 1)))
     (declare (type (integer 0 64) width))
     `(progn
-     (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
-                                charset-run)
-                               (values fixnum &optional))
-                     ,name))
-     (defun ,name (sap start end cr)
-       (declare (type sb-sys:system-area-pointer sap)
-                (type fixnum start end)
-                (type charset-run cr)
-                (optimize (speed 3) (safety 0) (debug 0)))
-       (when (>= start end)
-         (return-from ,name ,not-found-expr))
-       (let* ((lo0 (cr-lo0 cr))
-              (span0 (cr-span0 cr))
-              (hi0 (+ lo0 span0))
-              (lo1 (cr-lo1 cr))
-              (span1 (cr-span1 cr))
-              (hi1 (+ lo1 span1))
-              (b0 (cr-b0 cr))
-              (b1 (cr-b1 cr))
-              (delim (cr-delim cr))
-              (wide (cr-lut-wide cr)))
-         (declare (type (unsigned-byte 8) lo0 span0 lo1 span1 b0 b1 delim)
-                  (type fixnum hi0 hi1)
-                  (ignorable lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))
-         (ecase (cr-kind cr)
-           ,@(loop for kind in '(:range :range2 :pos-lut :neg-bytes2
-                                 :neg-range :neg-lut)
-                   collect `(,kind ,(%gen-cr-scan-form
-                                     name kind invert-p not-found-expr
-                                     width)))))))))
+       (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
+                                  charset-run)
+                                 (values fixnum &optional))
+                       ,name))
+       (defun ,name (sap start end cr)
+         (declare (type sb-sys:system-area-pointer sap)
+                  (type fixnum start end)
+                  (type charset-run cr)
+                  (optimize (speed 3) (safety 0) (debug 0)))
+         (when (>= start end)
+           (return-from ,name ,not-found-expr))
+         ,(%cr-kind-dispatch
+           '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut)
+           (lambda (kind)
+             (%gen-cr-scan-form name kind invert-p not-found-expr width)))))))
 
 (%define-cr-scanner simd-find-charset-run-start-sap nil -1)
 (%define-cr-scanner simd-find-charset-run-end-sap t end)
@@ -1877,25 +1884,12 @@ run of MIN-RUN bytes of it if true, else with one."
                 (optimize (speed 3) (safety 0) (debug 0)))
        (when (>= start end)
          (return-from ,name (values 0 0)))
-       (let* ((lo0 (cr-lo0 cr))
-              (span0 (cr-span0 cr))
-              (hi0 (+ lo0 span0))
-              (lo1 (cr-lo1 cr))
-              (span1 (cr-span1 cr))
-              (hi1 (+ lo1 span1))
-              (b0 (cr-b0 cr))
-              (b1 (cr-b1 cr))
-              (delim (cr-delim cr))
-              (wide (cr-lut-wide cr)))
-         (declare (type (unsigned-byte 8) lo0 span0 lo1 span1 b0 b1 delim)
-                  (type fixnum hi0 hi1)
-                  (ignorable lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))
-         (ecase (cr-kind cr)
-           ,@(loop for kind in (if runs
-                                   '(:range :range2 :pos-lut)
-                                   '(:range :range2 :pos-lut :neg-bytes2
-                                     :neg-range :neg-lut))
-                   collect `(,kind ,(%gen-cr-count-form kind width runs))))))))
+       ,(%cr-kind-dispatch
+         (if runs
+             '(:range :range2 :pos-lut)
+             '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut))
+         (lambda (kind)
+           (%gen-cr-count-form kind width runs))))))
 
 (%define-charset-counter simd-count-charset-lines-sap nil
   "Count the lines in SAP[START..END) that have a byte of the CHARSET-RUN CR,
