@@ -1154,6 +1154,87 @@ its character, as no match begins within one."
       (nth-value 1 (utf8-decode-sap sap position stop))
       (%past-run run sap position stop)))
 
+(declaim (inline %search-by-prefilter))
+(defun %search-by-prefilter (regexp sap start limit beg end stop registers)
+  "SEARCH-SAP for a regexp that has a string, or a few, that a match begins
+with or contains.  A SIMD search for it gives the positions to try."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start limit beg end stop)
+           (type fixnum-vector registers)
+           (optimize (speed 3) (safety 0)))
+  (let ((forward (<= start limit))
+        (run (re-lead-run regexp))
+        (utf8 (re-utf8 regexp))
+        (position start))
+    (declare (type fixnum position))
+    (loop
+      (let ((candidate (prefilter-candidate-sap
+                        regexp sap position limit beg end stop)))
+        (declare (type fixnum candidate))
+        (when (< candidate 0)
+          (return nil))
+        (let ((m (%match-in-sap-raw regexp sap candidate beg end stop
+                                    registers)))
+          (declare (type fixnum m))
+          (when (>= m 0)
+            (return candidate))
+          ;; Where to go on.  Backwards, one before.  Forwards, after the
+          ;; run that the JIT found, or else after the character, or
+          ;; the run of bytes the regexp starts with.
+          (setf position (cond ((not forward) (1- candidate))
+                               ((<= m -3) (- -2 m))
+                               (t (%next-start run sap utf8
+                                               candidate stop))))
+          (when (if forward (> position limit) (= candidate limit))
+            (return nil)))))))
+
+(declaim (inline %search-by-fastmap))
+(defun %search-by-fastmap (regexp sap start limit beg end stop registers)
+  "SEARCH-SAP for a regexp that has no string to look for.  A table of the
+characters that a match can begin with rules out the other positions."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start limit beg end stop)
+           (type fixnum-vector registers)
+           (optimize (speed 3) (safety 0)))
+  (let ((forward (<= start limit))
+        (run (re-lead-run regexp))
+        (utf8 (re-utf8 regexp))
+        (lo (re-fastmap-lo regexp))
+        (hi (re-fastmap-hi regexp))
+        (others (re-fastmap-non-ascii regexp))
+        (case-fold (re-case-fold regexp))
+        (anywhere (re-can-be-null regexp))
+        (position start))
+    (declare (type (unsigned-byte 64) lo hi)
+             (type fixnum position))
+    (loop
+      (let ((tried (and (or anywhere
+                            (= position end)
+                            (let ((b (sb-sys:sap-ref-8 sap position)))
+                              (if (or (not utf8) (< b 128))
+                                  (fastmap-has-p b lo hi others
+                                                 case-fold utf8)
+                                  (multiple-value-bind (cp next)
+                                      (utf8-decode-sap sap position stop)
+                                    (declare (ignore next))
+                                    (fastmap-has-p cp lo hi others
+                                                   case-fold utf8)))))
+                        t)))
+        (when (and tried
+                   (>= (%match-sap regexp sap position beg end stop
+                                   registers)
+                       0))
+          (return position))
+        (when (= position limit)
+          (return nil))
+        (setf position (cond ((not forward) (1- position))
+                             (t (%next-start (and tried run) sap utf8
+                                             position stop))))
+        (when (and forward (> position limit))
+          (return nil))))))
+
 (defun search-sap (regexp sap start limit beg end stop registers)
   "Search SAP for a match of REGEXP, trying the positions from START to LIMIT,
 and going backwards if LIMIT is before START.  Return where the match starts,
@@ -1165,75 +1246,13 @@ or nil if there is none.  BEG, END, STOP and REGISTERS are as for MATCH-SAP."
            (optimize (speed 3) (safety 0)))
   (when (required-missing-p regexp sap (min start limit) stop)
     (return-from search-sap nil))
-  (let* ((pf (re-prefilter regexp))
-         (kind (pf-kind pf))
-         (forward (<= start limit))
-         (run (re-lead-run regexp))
-         (utf8 (re-utf8 regexp))
-         ;; the start positions share one stack and one record of choices
-         (*kept-stack* (list #()))
-         (*kept-memo* (cons nil -1)))
+  (let (;; the start positions share one stack and one record of choices
+        (*kept-stack* (list #()))
+        (*kept-memo* (cons nil -1)))
     (declare (dynamic-extent *kept-stack* *kept-memo*))
-    ;; Two ways to find the positions worth trying.  If the regexp has a
-    ;; string, or a few, that a match begins with or contains, a SIMD search
-    ;; for it gives the positions.  Otherwise a table of the characters a
-    ;; match can begin with rules out the rest.
-    (if (not (eq kind :none))
-        (let ((position start))
-          (declare (type fixnum position))
-          (loop
-            (let ((candidate (prefilter-candidate-sap
-                              regexp sap position limit beg end stop)))
-              (declare (type fixnum candidate))
-              (when (< candidate 0)
-                (return nil))
-              (let ((m (%match-in-sap-raw regexp sap candidate beg end stop
-                                          registers)))
-                (declare (type fixnum m))
-                (when (>= m 0)
-                  (return candidate))
-                ;; Where to go on.  Backwards, one before.  Forwards, after the
-                ;; run that the JIT found, or else after the character, or
-                ;; the run of bytes the regexp starts with.
-                (setf position (cond ((not forward) (1- candidate))
-                                     ((<= m -3) (- -2 m))
-                                     (t (%next-start run sap utf8
-                                                     candidate stop))))
-                (when (if forward (> position limit) (= candidate limit))
-                  (return nil))))))
-        (let ((lo (re-fastmap-lo regexp))
-              (hi (re-fastmap-hi regexp))
-              (others (re-fastmap-non-ascii regexp))
-              (case-fold (re-case-fold regexp))
-              (anywhere (re-can-be-null regexp)))
-          (declare (type (unsigned-byte 64) lo hi))
-          (let ((position start))
-            (declare (type fixnum position))
-            (loop
-              (let ((tried (and (or anywhere
-                                    (= position end)
-                                    (let ((b (sb-sys:sap-ref-8 sap position)))
-                                      (if (or (not utf8) (< b 128))
-                                          (fastmap-has-p b lo hi others
-                                                         case-fold utf8)
-                                          (multiple-value-bind (cp next)
-                                              (utf8-decode-sap sap position stop)
-                                            (declare (ignore next))
-                                            (fastmap-has-p cp lo hi others
-                                                           case-fold utf8)))))
-                                t)))
-                (when (and tried
-                           (>= (%match-sap regexp sap position beg end stop
-                                             registers)
-                               0))
-                  (return position))
-                (when (= position limit)
-                  (return nil))
-                (setf position (cond ((not forward) (1- position))
-                                     (t (%next-start (and tried run) sap utf8
-                                                     position stop))))
-                (when (and forward (> position limit))
-                  (return nil)))))))))
+    (if (eq (pf-kind (re-prefilter regexp)) :none)
+        (%search-by-fastmap regexp sap start limit beg end stop registers)
+        (%search-by-prefilter regexp sap start limit beg end stop registers))))
 
 (defun make-regexp-registers (regexp)
   "Allocate a register vector sized for REGEXP's capture groups."
