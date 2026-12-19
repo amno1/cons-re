@@ -72,10 +72,10 @@ registers`:
 - `beg` and `end` are where the text begins and ends, for `^`, `$` and
   `\b`. `stop` is where a match may reach, and may be less than `end`. Text
   from `stop` to `end` is only looked at for `\b`, `\<` and `\>`, as in Emacs.
-- `match-in-ub8` does not search.  It tries to match only at `start`, and
+- `match-ub8` does not search.  It tries to match only at `start`, and
   returns where the match ends, or -1 if there is none there.  For example,
   `ab` matches in `xab` at 1 but not at 0.
-- `search-sap` and `match-in-sap` take a system-area-pointer in place of the
+- `search-sap` and `match-sap` take a system-area-pointer in place of the
   octets, (useful for mmaped files). The memory must stay put while they run.
 
 ### The keywords of `compile-regexp`

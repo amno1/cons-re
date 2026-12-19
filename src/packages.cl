@@ -111,11 +111,11 @@
    #:invalid-regexp-message
    #:literal-at-sap
    #:make-regexp-registers
-   #:match-in-sap
+   #:match-sap
    #:word-code-p
    #:space-code-p
    #:sap-prev-codepoint
-   #:match-in-ub8
+   #:match-ub8
    #:pf-kind
    #:pf-rare-a
    #:pf-rare-b

@@ -749,8 +749,8 @@ when JIT fail-skip identifies fail-pos past a leading disjoint [cs]+ run."
   (vm-body))
 
 (declaim (ftype (function (t t t t t t t) (values fixnum &optional))
-                match-in-sap))
-(defun match-in-sap (regexp sap start beg end stop registers)
+                match-sap))
+(defun match-sap (regexp sap start beg end stop registers)
   "Match REGEXP at START in SAP[BEG..END) bounded by STOP.
 Returns the exclusive match end position, or -1."
   (declare (type compiled-regexp regexp)
@@ -938,7 +938,7 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
                                                            case-fold utf8)))))
                                 t)))
                 (when (and tried
-                           (>= (match-in-sap regexp sap position beg end stop
+                           (>= (match-sap regexp sap position beg end stop
                                              registers)
                                0))
                   (return position))
@@ -956,8 +956,8 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
   (let ((groups (min (re-group-count regexp) +re-max-regnum+)))
     (make-array (* 2 (1+ groups)) :element-type 'fixnum :initial-element -1)))
 
-(defun match-in-ub8 (regexp octets start beg end stop registers)
-  "Pin OCTETS and call MATCH-IN-SAP."
+(defun match-ub8 (regexp octets start beg end stop registers)
+  "Pin OCTETS and call MATCH-SAP."
   ;; The SAP is boxed to be passed to the matcher, which is a full call.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
@@ -965,7 +965,7 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
            (type fixnum start beg end stop)
            (type fixnum-vector registers))
   (sb-sys:with-pinned-objects (octets)
-    (match-in-sap regexp (sb-sys:vector-sap octets) start beg end stop registers)))
+    (match-sap regexp (sb-sys:vector-sap octets) start beg end stop registers)))
 
 (defun search-ub8 (regexp octets start limit beg end stop registers)
   "Pin OCTETS and call SEARCH-SAP."
