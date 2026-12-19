@@ -1,0 +1,104 @@
+;;; test-regressions.lisp
+;;; Copyright (C) 2026  Arthur Miller
+
+;;; Cases that once gave a wrong answer, each with the answer it should give.
+;;;
+;;; Run: sbcl --script test-regressions.lisp
+
+(require :asdf)
+(dolist (dir '("../" "../../character-classes/"))
+  (push (truename (merge-pathnames
+                   dir (make-pathname :name nil :type nil
+                                      :defaults *load-truename*)))
+        asdf:*central-registry*))
+(handler-bind ((warning #'muffle-warning))
+  (asdf:load-system "cons-re"))
+
+(defpackage :test-regressions
+  (:use :cl :cons-re))
+(in-package :test-regressions)
+
+(defvar *checks* 0)
+(defvar *wrong* 0)
+
+(defun octets (string)
+  (coerce (sb-ext:string-to-octets string :external-format :utf-8)
+          '(simple-array (unsigned-byte 8) (*))))
+
+(defun check (what got want)
+  (incf *checks*)
+  (unless (equalp got want)
+    (incf *wrong*)
+    (format t "WRONG ~a: ~s, wanted ~s~%" what got want)))
+
+(defun search-from (pattern text from limit &rest keys)
+  "The start and the registers of the first match of PATTERN in TEXT."
+  (let* ((regexp (apply #'compile-regexp pattern keys))
+         (registers (make-regexp-registers regexp))
+         (bytes (octets text))
+         (end (length bytes))
+         (start (search-ub8 regexp bytes from limit 0 end end registers)))
+    (list start (and start (subseq registers 0 2)))))
+
+(defun forward (pattern text &rest keys)
+  (apply #'search-from pattern text 0 (length (octets text)) keys))
+
+(defun counts (pattern text &rest keys)
+  "How many lines of TEXT the line counter of PATTERN says match, and the
+number of lines."
+  (let* ((regexp (apply #'compile-regexp pattern keys))
+         (counter (make-line-counter regexp 10))
+         (bytes (octets text)))
+    (and counter
+         (sb-sys:with-pinned-objects (bytes)
+           (multiple-value-list
+            (funcall counter (sb-sys:vector-sap bytes) 0 (length bytes)))))))
+
+(let ((nl (string #\Newline)))
+  ;; a dot takes a newline, so the loop of .* may not be left to the newline
+  (check ".*NL" (forward (format nil ".*~a" nl) (format nil "abc~adef" nl)
+                         :dialect :ere)
+         '(0 #(0 4)))
+  (check ".*NL multiline"
+         (forward (format nil ".*~a" nl) (format nil "abc~adef" nl)
+                  :dialect :ere :multiline t)
+         '(0 #(0 4)))
+  ;; the counter of the lines that end in one byte, with case folded
+  (check "_$ fold" (counts "_$" (format nil "a_~ab_~ac" nl nl)
+                           :dialect :ere :case-fold t)
+         '(2 3))
+  (check "1$ fold" (counts "1$" (format nil "x1~ax~a~ay" nl (code-char 17) nl)
+                           :dialect :ere :case-fold t)
+         '(1 3))
+  (check "a$ fold" (counts "a$" (format nil "xA~axa~ax!" nl nl)
+                           :dialect :ere :case-fold t)
+         '(2 3)))
+
+;; the last start before a point, in a run of the letters that lead
+(check "backward 2 1" (search-from "[a-z]+=" "aaa=" 2 1 :dialect :ere)
+       '(2 #(2 4)))
+(check "backward 2 0" (search-from "[a-z]+=" "aaa=" 2 0 :dialect :ere)
+       '(2 #(2 4)))
+(check "backward 3 0" (search-from "[a-z]+=" "aaa=" 3 0 :dialect :ere)
+       '(2 #(2 4)))
+(check "backward 1 0" (search-from "[a-z]+=" "aaa=" 1 0 :dialect :ere)
+       '(1 #(1 4)))
+
+;; a pattern of octets is the text they hold, and may be looked up again
+(check "octets pattern" (re-pattern (compile-regexp (octets "é"))) "é")
+(let ((a (cached-compile-regexp (octets "abc") :dialect :ere))
+      (b (cached-compile-regexp (octets "abc") :dialect :ere)))
+  (check "cached octets" (eq a b) t))
+(check "cached longest"
+       (cons-re::re-posix (cached-compile-regexp "a|ab" :dialect :ere :longest t)) t)
+(check "cached longest apart from plain"
+       (eq (cached-compile-regexp "a|ab" :dialect :ere :longest t)
+           (cached-compile-regexp "a|ab" :dialect :ere))
+       nil)
+(check "cached string apart from octets"
+       (eq (cached-compile-regexp "abc" :dialect :ere)
+           (cached-compile-regexp (octets "abc") :dialect :ere))
+       nil)
+
+(format t "~d checks, ~d wrong~%" *checks* *wrong*)
+(sb-ext:exit :code (if (zerop *wrong*) 0 1))

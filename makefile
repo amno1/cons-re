@@ -3,6 +3,6 @@ LISP ?= sbcl
 
 .PHONY: test
 test:
-	cd tests && for t in test-dfa test-search test-set test-utf8-run; do \
+	cd tests && for t in test-dfa test-search test-set test-utf8-run test-regressions; do \
 		$(LISP) --script $$t.lisp || exit 1; \
 	done

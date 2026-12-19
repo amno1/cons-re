@@ -61,9 +61,10 @@ match from a position, and `match-in-sap` and `match-in-ub8` match at one.
 make test
 ```
 
-The three scripts in `tests/` compare the DFA, the search with its
-prefilters, and the string sets with the plain matcher on random patterns and
-lines, and each reports the number of wrong answers, which should be 0.
+Four scripts in `tests/` compare the DFA, the search with its prefilters, the
+string sets and the scanners of UTF-8 runs with the plain matcher on random
+patterns and lines, and each reports the number of wrong answers, which should
+be 0.  `test-regressions.lisp` holds cases that once gave a wrong answer.
 
 `tools/gen-classes.lisp` writes `src/regex-tables.cl` from the locale tables
 of glibc.
