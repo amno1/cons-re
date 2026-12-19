@@ -118,20 +118,6 @@ or the automaton is faster for them."
                        (= (aref (the ub8-vector literal) 1) folded)
                        (literal-at-sap sap at literal (fat-case-fold fat))))))
 
-(defmacro %and-8 (a b)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:u8.64-and ,a ,b)
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-and ,a ,b)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
-
 (defmacro %high-nibbles (vector nibble)
   "The upper four bits of each byte of VECTOR, as the lower four."
   (cond

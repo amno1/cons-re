@@ -124,6 +124,20 @@
      (error "AVX2 not available"))
     (t (error "Scalar backend"))))
 
+(defmacro %and-8 (a b)
+  (cond
+    ((simd-backend-p "avx512")
+     #+cons-re-avx512bw
+     `(avx512bw:u8.64-and ,a ,b)
+     #-cons-re-avx512bw
+     (error "AVX-512BW not available"))
+    ((simd-backend-p "avx2")
+     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+     `(avx2:u8.32-and ,a ,b)
+     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+     (error "AVX2 not available"))
+    (t (error "Scalar backend"))))
+
 (defmacro %or-8 (a b)
   (cond
     ((simd-backend-p "avx512")
@@ -539,11 +553,7 @@ The option :reach is how far past a place the mask reads, less one vector."
                    (loop while (<= (+ i ,width) vec-limit)
                          do (let* ((m0 (%lut-nibble-and (%load-8 sap i) lo0 hi0 nibble))
                                    (m1 (%lut-nibble-and (%load-8 sap (1+ i)) lo1 hi1 nibble))
-                                   (mask (%nonzero-mask-8
-                                          ,(if (simd-backend-p "avx512")
-                                               #+cons-re-avx512bw '(avx512bw:u8.64-and m0 m1)
-                                               #-cons-re-avx512bw nil
-                                               '(avx2:u8.32-and m0 m1)))))
+                                   (mask (%nonzero-mask-8 (%and-8 m0 m1))))
                               (declare (type (unsigned-byte 64) mask))
                               (loop while (plusp mask)
                                     do (let* ((bit (the (mod 64) (ftzcnt mask)))
@@ -559,11 +569,7 @@ The option :reach is how far past a place the mask reads, less one vector."
                             (skip (- i tail-i))
                             (m0 (%lut-nibble-and (%load-8 sap tail-i) lo0 hi0 nibble))
                             (m1 (%lut-nibble-and (%load-8 sap (1+ tail-i)) lo1 hi1 nibble))
-                            (mask (ash (%nonzero-mask-8
-                                        ,(if (simd-backend-p "avx512")
-                                             #+cons-re-avx512bw '(avx512bw:u8.64-and m0 m1)
-                                             #-cons-re-avx512bw nil
-                                             '(avx2:u8.32-and m0 m1)))
+                            (mask (ash (%nonzero-mask-8 (%and-8 m0 m1))
                                        (- skip))))
                        (declare (type fixnum tail-i skip)
                                 (type (unsigned-byte 64) mask))
