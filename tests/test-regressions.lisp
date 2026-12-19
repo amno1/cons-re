@@ -107,6 +107,17 @@ number of lines."
            (cached-compile-regexp (octets "abc") :dialect :ere))
        nil)
 
+;; a set of few strings, if it is asked for
+(check "string set of 3" (and (make-string-set '("foo" "bar" "baz")) t) nil)
+(let* ((set (make-string-set '("foo" "bar" "baz") :few 0))
+       (bytes (octets "xx bar yy"))
+       (end (length bytes)))
+  (check "string set of 3, few 0"
+         (and set
+              (sb-sys:with-pinned-objects (bytes)
+                (string-set-search set (sb-sys:vector-sap bytes) 0 end)))
+         3))
+
 ;; a DFA is for lines that end with newlines, and must have room for its rows
 (check "dfa for newline" (and (make-line-dfa (compile-regexp "ab+c" :dialect :ere)) t) t)
 (check "dfa for NUL" (make-line-dfa (compile-regexp "ab+c" :dialect :ere :line-delim 0)) nil)

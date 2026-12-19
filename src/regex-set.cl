@@ -510,10 +510,11 @@ number 0 is for the others, and no string holds a newline."
                 (when layout
                   (%write-set layout classes strings case-fold)))))))))
 
-(defun make-string-set (strings &key case-fold (utf8 t))
-  "A set of STRINGS, if there are too many for the prefilter and all can be in
-one; otherwise nil."
-  (when (nthcdr +re-teddy-max-literals+ strings)
+(defun make-string-set (strings &key case-fold (utf8 t)
+                                    (few +re-teddy-max-literals+))
+  "A set of STRINGS, if there are more than FEW, which the prefilter takes, and
+all can be in one; otherwise nil.  FEW is 0 for a set of any number."
+  (when (nthcdr few strings)
     (let ((literals (loop for string in strings
                           for bytes = (%string-octets string case-fold utf8)
                           unless bytes do (return-from make-string-set nil)
