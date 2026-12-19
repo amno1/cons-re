@@ -16,13 +16,13 @@
 
 ;;; Commentary:
 
-;;; A lazy DFA - finds the next line a regexp may match. The states are
-;;; made as the input reaches them, and kept in a table of a fixed size.
+;;; A lazy DFA that finds the next line a regexp may match.  States are made
+;;; when the input first reaches them, and kept in a table of fixed size.
 ;;;
-;;; The ideas are those of GNU's dfa.c, which scans many lines at once and
-;;; leaves what it cannot settle to another engine, and of the lazy DFA of
-;;; Rust's regex-automata, which clears its states when they no longer fit and
-;;; sees a match one byte late, so that what follows can decide $ and \b.
+;;; The ideas come from GNU's dfa.c, which scans many lines at once and leaves
+;;; what it cannot settle to another engine, and from the lazy DFA of Rust's
+;;; regex-automata, which clears its states when they no longer fit and sees a
+;;; match one byte late, so that the byte after it can decide $ and \b.
 
 ;;; Code:
 
@@ -31,24 +31,36 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (defconstant +dfa-table-size+ (ash 1 19) ;; 2 MiB
-  "Number of entries a transition table can grow to.")
+  "Max number of entries in a transition table.")
 
 (defconstant +dfa-first-size+ 4096
   "The initial number of entries in a transition table.")
 
+;; The DFA scans a long line in windows. The first window is 512 bytes. Each
+;; window that finds no match doubles the next one, up to 64 KiB. When a window
+;; finds a match, the size goes back to 512, because matches tend to come in
+;; groups and a big window would waste work. So the constant is the starting
+;; size, and also the size after a match.
 (defconstant +dfa-first-window+ 512
-  "Bytes in the first window of a search, and in the one after a match.")
+  "Bytes in the first searh window, and in the one after a match.")
 
 (defconstant +dfa-last-window+ (* 64 1024)
-  "Bytes in the largest window, scanned as four pieces side by side.")
+  "Bytes in the largest window; split into four parts scanned in turn.")
 
 (defconstant +dfa-unknown+ 0)
 (defconstant +dfa-match+ 1)
 
+;; Offsets 0 and 1 are taken by the two special values in the table. 0 is
+;; +dfa-unknown+, which means "this transition hasn't been computed yet". 1 is
+;; +dfa-match+, which means "this transition finds a match". A transition holds
+;; either one of those or the entry of the state it goes to. If the first row's
+;; entry is 0, it is an uncomputed transition. The offset therefore starts at 2,
+;; and %add-row makes each entry 2 + row number * width. %entry-row subtracts
+;; the 2 again.
 (defstruct (line-dfa (:conc-name dfa-) (:copier nil)
                      (:constructor %make-line-dfa))
-  "The states made so far.  A state is a row of TABLE, and is known there by
-where the row begins, plus two."
+  "The states made so far.  Each state is a row of TABLE, and is identified
+by the offset of its row plus two."
   (nfa nil :type nfa)
   (start 0 :type fixnum)
   ;; a match found in an ASCII line is one the engine would find
@@ -71,24 +83,44 @@ where the row begins, plus two."
 
 ;;; Byte classes
 
-(defun %same-column-p (nfa one other)
-  "True if no state of NFA tells the bytes ONE and OTHER apart."
-  (declare (type nfa nfa)
-           (type (unsigned-byte 8) one other))
-  (flet ((context (byte)
-           (cond ((= byte 10) :newline)
-                 ((>= byte 128) :high)
-                 ((word-code-p byte nil) :word)
-                 (t :other))))
-    (and (eq (context one) (context other))
-         (loop for kind across (nfa-kinds nfa)
-               for arg across (nfa-args nfa)
-               always (or (not (eq kind :byte))
-                          (= (sbit (the simple-bit-vector arg) one)
-                             (sbit (the simple-bit-vector arg) other)))))))
+(declaim (inline %byte-context))
+(defun %byte-context (byte)
+  "Wheter BYTE is :newline, :high, :word or :other."
+  (declare (type (unsigned-byte 8) byte))
+  (cond ((= byte 10) :newline)
+        ((>= byte 128) :high)
+        ((word-code-p byte nil) :word)
+        (t :other)))
 
+;; The test has two parts:
+;;
+;; Context. Both bytes must have the same context: newline, high byte, word
+;; character or other. The assertions \b, ^ and $ can see this.  Byte
+;; sets. Every :byte state of the NFA must accept both bytes or reject both.
+;;
+;; With a|b, for example, a and b are different bytes, but the regexp can't tell
+;; x from y. So x and y share a column in the DFA table, and the table stays
+;; small. Here a and b get different columns, and so do x and y, because the
+;; regexp treats them differently from a and b.
+(defun %same-column-p (nfa byte other)
+  "True if NFA cannot differentiate BYTE from OTHER."
+  (declare (type nfa nfa)
+           (type (unsigned-byte 8) byte other))
+  (and (eq (%byte-context byte) (%byte-context other))
+       (loop for kind across (nfa-kinds nfa)
+             for arg across (nfa-args nfa)
+             always (or (not (eq kind :byte))
+                        (= (sbit (the simple-bit-vector arg) byte)
+                           (sbit (the simple-bit-vector arg) other))))))
+
+;; Two bytes share a column exactly when they are in the same class, so each
+;; column consists of one class of bytes. That holds because the NFA's way of
+;; telling bytes apart is an equivalence: if A looks like B and B looks like C,
+;; then A looks like C. The code relies on this when it compares each byte with
+;; only the first byte of each earlier class.
 (defun %byte-classes (nfa classes)
-  "Number the columns of the bytes in CLASSES.  Return how many there are."
+  "Give each byte in CLASSES the number of its column in the table.  Bytes
+that NFA cannot differentiate share a column.  Return the number of columns."
   (declare (type (simple-array (unsigned-byte 8) (256)) classes))
   (let ((firsts '())
         (count 0))
@@ -102,9 +134,9 @@ where the row begins, plus two."
                  (incf count)))))))
 
 (defun make-line-dfa (regexp &optional (size +dfa-table-size+) backward)
-  "A DFA for REGEXP, or nil if too large or REGEXP ends lines with other than
-newline.  SIZE limits its table.  BACKWARD reads from the match end.  It is for
-one thread."
+  "Make a DFA for REGEXP.  Return nil if it would be too large, or if REGEXP
+ends lines with something other than a newline.  SIZE limits the table.  If
+BACKWARD, the DFA reads from the end of a match.  Each thread needs its own."
   (declare (type compiled-regexp regexp)
            (type fixnum size))
   (when (/= (re-line-delim regexp) 10)
@@ -132,8 +164,8 @@ one thread."
 ;;; States
 
 (defun %holdsp (assertion before after)
-  "True if ASSERTION holds between BEFORE and AFTER, which are :newline, for
-a line's edge, :word, :other or :high."
+  "True if ASSERTION holds between BEFORE and AFTER.  Each of them says what
+is on that side: :newline for the edge of a line, :word, :other or :high."
   (let ((word-before (eq before :word))
         (word-after (eq after :word))
         ;; whether a high byte is part of a word is not looked into
@@ -148,8 +180,8 @@ a line's edge, :word, :other or :high."
       (t t))))
 
 (defun %closure (nfa states before after)
-  "The states that take a byte, reached from STATES between BEFORE and AFTER.
-The second value is true if the match state is reached."
+  "Return the states that take a byte, reached from STATES between BEFORE and
+AFTER (see %HOLDSP).  The second value is true if the match state is reached."
   (declare (type nfa nfa)
            (type list states))
   (loop with seen = (make-hash-table)
@@ -171,7 +203,7 @@ The second value is true if the match state is reached."
         finally (return (values found matched))))
 
 (defun %state-key (context states)
-  "A name for the set of STATES after a byte of CONTEXT."
+  "Return a key for the set of STATES after a byte of CONTEXT."
   (declare (type symbol context)
            (type list states))
   (let ((key (make-string (1+ (length states)))))
@@ -185,7 +217,7 @@ The second value is true if the match state is reached."
                           (values (unsigned-byte 32) &optional))
                 %add-row))
 (defun %add-row (dfa context states)
-  "The table entry of the state made of CONTEXT and STATES."
+  "Return the table entry of the state made of CONTEXT and STATES."
   (declare (type line-dfa dfa))
   (let ((key (%state-key context states)))
     (or (gethash key (dfa-numbers dfa))
@@ -194,7 +226,7 @@ The second value is true if the match state is reached."
           (setf (gethash key (dfa-numbers dfa)) entry)))))
 
 (defun %clear-states (dfa)
-  "Forget every state but the one a line begins in, which is the first row."
+  "Forget all states but the one a line starts in, which is the first row."
   (declare (type line-dfa dfa))
   (fill (dfa-table dfa) +dfa-unknown+)
   (clrhash (dfa-numbers dfa))
@@ -210,17 +242,10 @@ The second value is true if the match state is reached."
       (%add-row dfa :high start)
       (%add-row dfa :other '()))))
 
-(declaim (inline %byte-context))
-(defun %byte-context (byte)
-  (declare (type (unsigned-byte 8) byte))
-  (cond ((= byte 10) :newline)
-        ((>= byte 128) :high)
-        ((word-code-p byte nil) :word)
-        (t :other)))
-
 (declaim (inline %dead-entry))
 (defun %dead-entry (dfa)
-  "The entry of the state from which nothing matches, reading backwards."
+  "Return the entry of the state from which nothing matches when reading
+backwards."
   (declare (type line-dfa dfa))
   (+ 2 (* 4 (dfa-width dfa))))
 
@@ -229,13 +254,13 @@ The second value is true if the match state is reached."
                 %next-entry))
 (declaim (inline %entry-row))
 (defun %entry-row (dfa entry)
-  "The row of DFA that the state ENTRY is."
+  "Return the row of DFA for ENTRY."
   (declare (type line-dfa dfa)
            (type (integer 2 #xFFFFFFFF) entry))
   (aref (dfa-rows dfa) (floor (- entry 2) (dfa-width dfa))))
 
 (defun %next-entry (dfa entry byte)
-  "What the state ENTRY becomes on BYTE: another entry, or +DFA-MATCH+."
+  "Return the state that ENTRY goes to on BYTE: another entry or +DFA-MATCH+."
   (declare (type line-dfa dfa)
            (type (unsigned-byte 32) entry)
            (type (unsigned-byte 8) byte))
@@ -280,8 +305,8 @@ The second value is true if the match state is reached."
                           (values (or null (unsigned-byte 32)) &optional))
                 %make-transition))
 (defun %make-transition (dfa entry byte)
-  "Fill in the transition of ENTRY on BYTE and return it, or nil if the table
-had to be cleared so often that the DFA is not worth it."
+  "Fill in the transition of ENTRY on BYTE and return it.  Return nil if the
+table had to be cleared so often that the DFA is not worth it."
   (declare (type line-dfa dfa)
            (type (unsigned-byte 32) entry)
            (type (unsigned-byte 8) byte))
@@ -302,11 +327,12 @@ had to be cleared so often that the DFA is not worth it."
 ;;; A DFA for another thread
 
 (defconstant +dfa-fork-rows+ 4096
-  "The most states that are worth copying for another thread.")
+  "Most states worth copying to a DFA for another thread.")
 
 (defun fork-line-dfa (dfa)
-  "A DFA of the regexp of DFA, for another thread.  It begins with the states
-DFA has made, unless there are so many that they are unlikely to come again."
+  "Make a DFA of the same regexp as DFA, for another thread.  It starts with
+the states DFA has made, unless there are so many that they are unlikely to be
+needed again."
   (declare (type line-dfa dfa))
   (let* ((count (length (dfa-rows dfa)))
          (copy (%make-line-dfa
@@ -338,8 +364,8 @@ DFA has made, unless there are so many that they are unlikely to come again."
 
 (defun %run-dfa (dfa sap start end &optional (entry 2))
   "Run DFA over SAP[START..END), beginning in the state ENTRY.  Return where it
-stopped and the entry there: +DFA-MATCH+ at a match, a state's if END was
-reached, nil if it gave up."
+stopped and the entry there.  The entry is +DFA-MATCH+ at a match, the entry of
+a state if END was reached, or nil if the DFA gave up."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end entry))
@@ -362,21 +388,26 @@ reached, nil if it gave up."
              (incf at))
         finally (return (values at entry))))
 
-;;; Four pieces side by side
+;;; Four parts side by side
 ;;;
-;;; Each step of the DFA waits for the one before it, so a processor has time
-;;; to spare, which the steps of other lines can use.  The input is cut into
-;;; four pieces at ends of lines, and a byte of each is taken in turn.
-
+;;; A DFA step needs the state from the step before it. Scanning one stretch of
+;;; bytes is a chain of dependent table lookups, and the processor sits idle
+;;; while it waits for each one. Four independent parts give it four chains to
+;;; interleave, so it uses that idle time.
+;;;
+;;; The cuts are made at line ends (%cut looks for the next newline), so no line
+;;; is split between parts. That keeps each part's result valid on its own. A
+;;; match in an earlier part takes priority over one in a later part, which is
+;;; why %finish-lanes and %step-lanes handle the earlier parts first.
 (defstruct (lanes (:conc-name lane-) (:copier nil) (:predicate nil))
-  "Where each of the four pieces is, where it ends, and its state."
+  "The position, end and state of each of the four parts."
   (at (make-array 4 :element-type 'fixnum) :type (simple-array fixnum (4)))
   (end (make-array 4 :element-type 'fixnum) :type (simple-array fixnum (4)))
   (entry (make-array 4 :element-type 'fixnum :initial-element 2)
    :type (simple-array fixnum (4))))
 
 (defun %cut (sap start stop)
-  "Return the four pieces of the lines SAP[START..STOP)."
+  "Cut the lines SAP[START..STOP) into four parts."
   (declare (type sb-sys:system-area-pointer sap)
            (type (unsigned-byte 48) start stop))
   (let ((lanes (make-lanes))
@@ -396,15 +427,15 @@ reached, nil if it gave up."
               from to)))))
 
 (defun %steps-left (lanes)
-  "The bytes that all four pieces still have."
+  "Return the number of bytes that all four parts still have left."
   (declare (type lanes lanes))
   (loop for i of-type fixnum below 4
         minimize (the fixnum (- (aref (lane-end lanes) i)
                                 (aref (lane-at lanes) i)))))
 
 (defun %side-by-side (dfa sap lanes)
-  "Step the four pieces of LANES while all are in states made before and none
-has matched or ended."
+  "Step the four parts of LANES together, for as long as all are in states
+that were made before and none has matched or ended."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type lanes lanes))
@@ -442,10 +473,10 @@ has matched or ended."
           (aref (lane-entry lanes) 3) d)))
 
 (defun %finish-lanes (dfa sap lanes count)
-  "Run the first COUNT pieces of LANES to their ends, one after another.  Return
-where the first of them matched and +DFA-MATCH+, or else where the last ended
-and its state, which is nil if the DFA gave up, or :LOST if the table was
-cleared, and the states of the pieces are gone."
+  "Run the first COUNT parts of LANES to their ends, one after another.  Return
+where the first of them matched and +DFA-MATCH+.  Otherwise return where the
+last one ended and its state.  The state is nil if the DFA gave up, or :LOST if
+the table was cleared, which loses the states of the parts."
   (declare (type line-dfa dfa)
            (type lanes lanes)
            (type (integer 0 4) count))
@@ -454,13 +485,13 @@ cleared, and the states of the pieces are gone."
         (clears (dfa-clears dfa)))
     (declare (type fixnum at clears))
     (dotimes (i count (values at entry))
-      ;; a cleared table has forgotten the states of the other pieces
+      ;; a cleared table has forgotten the states of the other parts
       (unless (= clears (dfa-clears dfa))
         (return (values (aref (lane-at lanes) i) :lost)))
       (multiple-value-setq (at entry)
         (%run-dfa dfa sap (aref (lane-at lanes) i) (aref (lane-end lanes) i)
                   (aref (lane-entry lanes) i)))
-      ;; the pieces after one that ends where the input does are empty, and
+      ;; the parts after one that ends where the input does are empty, and
       ;; the state that counts at the end is its own
       (when (or (not entry)
                 (= (the fixnum entry) +dfa-match+)
@@ -468,9 +499,9 @@ cleared, and the states of the pieces are gone."
         (return (values at entry))))))
 
 (defun %step-lanes (dfa sap lanes)
-  "Take one byte of each of the pieces of LANES, making states as needed.
-Return the number of a piece that matched, :lost if the states of LANES can no
-longer be told, or nil."
+  "Take one byte from each part of LANES, making states as needed.  Return the
+number of a part that matched, :LOST if the table was cleared so that the
+states of the parts are gone, or nil."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type lanes lanes))
@@ -490,7 +521,7 @@ longer be told, or nil."
         (incf (aref (lane-at lanes) i))))))
 
 (defun %run-window (dfa sap start stop)
-  "As %RUN-DFA over the lines SAP[START..STOP), four pieces at a time."
+  "Do %RUN-DFA over the lines SAP[START..STOP), four parts at a time."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start stop))
@@ -508,7 +539,7 @@ longer be told, or nil."
         (cond ((eq event :lost)
                (return (%run-dfa dfa sap start stop)))
               (event
-               ;; only a match in an earlier piece comes before this one
+               ;; only a match in an earlier part comes before this one
                (let ((match (aref (lane-at lanes) event)))
                  (multiple-value-bind (at entry)
                      (%finish-lanes dfa sap lanes event)
@@ -521,7 +552,7 @@ longer be told, or nil."
                                (values match +dfa-match+)))))))))))
 
 (defun %window-end (sap start end size)
-  "Where the line ends that is SIZE bytes or more past START, or END."
+  "Return where the line ends that is SIZE bytes or more past START, or END."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum start end size))
   (if (<= (- end start) size)
@@ -532,11 +563,11 @@ longer be told, or nil."
         (if (< newline 0) end (1+ newline)))))
 
 (defun dfa-search (dfa sap start end)
-  "Look in SAP[START..END), whose lines end with newlines but maybe the last,
-for a line the regexp of DFA may match.  START begins a line.
+  "Look in SAP[START..END) for a line that the regexp of DFA may match.  The
+lines end with newlines, except that the last may not.  START begins a line.
 
 Return a position in the first such line, or END if there is none.  Return nil
-if the DFA gave up, and cannot tell."
+if the DFA gave up and cannot tell."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
@@ -587,7 +618,7 @@ if the DFA gave up, and cannot tell."
 
 (defun dfa-certain-p (dfa sap start end)
   "True if a match that DFA finds in the line SAP[START..END) is certain, so
-that the engine need not confirm it."
+the engine does not need to confirm it."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
