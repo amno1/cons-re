@@ -1,4 +1,5 @@
-;;; regex-compile.cl --- compile sed regexp AST to bytecode and skip loops
+;;; regex-compile.cl --- compile a regexp AST to bytecode and skip loops
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by

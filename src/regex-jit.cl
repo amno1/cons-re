@@ -1,4 +1,18 @@
-;;; regex-jit.cl --- x86-64 native code emitter & direct-call VOP for sed regexps
+;;; regex-jit.cl --- x86-64 native code emitter & direct-call VOP for regexps
+;;; Copyright (C) 2026  Arthur Miller
+
+;;; This program is free software; you can redistribute it and/or modify
+;;; it under the terms of the GNU General Public License as published by
+;;; the Free Software Foundation, either version 3 of the License, or
+;;; (at your option) any later version.
+;;;
+;;; This program is distributed in the hope that it will be useful,
+;;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;;; GNU General Public License for more details.
+;;;
+;;; You should have received a copy of the GNU General Public License
+;;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 (in-package :cons-re)
 
@@ -98,11 +112,11 @@
     "Maximum bytes of machine stack used for JIT backtrack frames (~341 frames).")
 
   (defvar *regex-jit-enabled* t
-    "When NIL, disable x86-64 regex JIT regardless of SED_NO_JIT.")
+    "When NIL, disable x86-64 regex JIT regardless of CONS_RE_NO_JIT.")
 
   (defun %regex-jit-enabled-p ()
     (and *regex-jit-enabled*
-         (let ((v (sb-ext:posix-getenv "SED_NO_JIT")))
+         (let ((v (sb-ext:posix-getenv "CONS_RE_NO_JIT")))
            (not (and v (plusp (length v)))))))
 
   (defun %make-static-ascii-charset (pred negated)

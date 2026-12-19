@@ -1,4 +1,5 @@
 ;;; regex-vm.cl --- zero-consing backtracking regexp VM over SAPs and byte vectors
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -574,7 +575,7 @@ UTF-8 is what is read."
                  (when (or (< cp 0) (syntax-match-p operand cp)) (go fail))
                  (setf pos next-pos)
                  (incf pc)))
-              ;; Anychar in sed pattern space consumes to STOP (delimiter already excluded).
+              ;; Anychar consumes to STOP (delimiter already excluded).
               (skip-anychar
                (setf pos (if utf8 (utf8-valid-end sap pos stop) stop))
                (incf pc))

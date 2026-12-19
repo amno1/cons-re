@@ -1,4 +1,5 @@
-;;; regex-parse.cl --- BRE/ERE regexp parser for sed, to an AST
+;;; regex-parse.cl --- BRE/ERE regexp parser, to an AST
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -15,7 +16,7 @@
 
 ;;; Commentary:
 
-;; Parses POSIX/GNU sed BRE and ERE regular expressions into an AST:
+;; Parses POSIX/GNU BRE and ERE regular expressions into an AST:
 ;;
 ;;   (:char CODE)  (:any)  (:set CHARSET)  (:syntax CLASS)  (:not-syntax CLASS)
 ;;   (:assert KIND)  (:backref N)  (:empty)
@@ -540,10 +541,10 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
       (124 (if (or ere posix) (rp-literal parser 124) (rp-alternation parser))) ; |
       (43 (if (or ere posix) (rp-literal parser 43) (parse-postfix parser 43))) ; +
       (63 (if (or ere posix) (rp-literal parser 63) (parse-postfix parser 63))) ; ?
-      ;; Standard sed escapes
+      ;; Standard escapes
       (110 (rp-literal parser 10))                                        ; \n
       (116 (rp-literal parser 9))                                         ; \t
-      ;; GNU sed extensions (disabled under --posix)
+      ;; GNU extensions (disabled under --posix)
       (120 (if posix (rp-literal parser 120) (parse-hex-escape parser)))  ; \xHH
       (115 (if posix                                                      ; \s
                (rp-literal parser 115)

@@ -1,4 +1,5 @@
-;;; regex-prefilter.cl --- fastmap and SIMD prefilter selection for sed regexps
+;;; regex-prefilter.cl --- fastmap and SIMD prefilter selection for regexps
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -544,7 +545,7 @@ It is nil also where the prefilter of REGEXP already looks for a string."
           (re-required regexp) (required-prefilter regexp))
     regexp))
 
-;;; Direct ASCII [charset]+ run descriptor (VM bypass for subst.cl)
+;;; Direct ASCII [charset]+ run descriptor (VM bypass)
 
 ;; The 64-bit slots are boxed when read through their accessors.
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -808,7 +809,7 @@ return (VALUES ASCII-BITS NEGATED-P), else (VALUES NIL NIL)."
         *space-stop-lut-wide*    (%build-syntax-stop-lut #'space-code-p)
         *notspace-stop-lut-wide* (%build-syntax-stop-lut (lambda (c u) (not (space-code-p c u))))))
 
-;;; Direct EOL-anchored [cs]*<lit>$ / <lit>$ descriptor (VM/JIT bypass for subst.cl)
+;;; Direct EOL-anchored [cs]*<lit>$ / <lit>$ descriptor (VM/JIT bypass)
 
 ;; The 64-bit slots are boxed when read through their accessors.
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))

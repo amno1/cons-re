@@ -1,4 +1,5 @@
-;;; regex-simd.cl --- AVX-512 / AVX2 / scalar SAP search kernels for sed
+;;; regex-simd.cl --- AVX-512 / AVX2 / scalar SAP search kernels
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -18,7 +19,7 @@
 ;; Zero-copy SIMD search kernels operating directly on raw
 ;; `sb-sys:system-area-pointer' ranges (from mmap or pinned UB8-VECTORs).
 ;; Width is chosen at compile time: 64 bytes (AVX-512BW), 32 bytes (AVX2),
-;; or 0 (scalar fallback).  Set SED_NO_SIMD=1 or `*regex-simd-backend*' to
+;; or 0 (scalar fallback).  Set CONS_RE_NO_SIMD=1 or `*regex-simd-backend*' to
 ;; override.
 
 ;;; Code:
@@ -34,7 +35,7 @@
     ;; The SIMD packages may not exist, so the functions are found by name
     ;; at run time, which is a full call the compiler cannot see through.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let ((no-simd (sb-ext:posix-getenv "SED_NO_SIMD")))
+    (let ((no-simd (sb-ext:posix-getenv "CONS_RE_NO_SIMD")))
       (when (and no-simd (plusp (length no-simd)))
         (return-from detect-regex-simd-backend :scalar)))
     (flet ((has (set)

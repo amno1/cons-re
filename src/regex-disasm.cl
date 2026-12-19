@@ -1,4 +1,5 @@
-;;; regex-disasm.cl --- compiled sed regexps, as text
+;;; regex-disasm.cl --- compiled regexps, as text
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by

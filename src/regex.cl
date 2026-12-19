@@ -1,4 +1,5 @@
 ;;; regex.cl --- the data of the regexp engine: opcodes, charsets, compiled patterns
+;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -15,7 +16,7 @@
 
 ;;; Commentary:
 
-;; Backtracking regex bytecode engine for sed (BRE / ERE / POSIX):
+;; Backtracking regex bytecode engine (BRE / ERE / POSIX):
 ;;
 ;;   regex.cl            opcodes, charsets, classes, case-folding, cache
 ;;   regex-parse.cl      BRE/ERE/POSIX syntax parser to AST
