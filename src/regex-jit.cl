@@ -549,6 +549,88 @@ shifted down first."
       (xb-jcc32 xb #x85 top)
       (setf (gethash done labels) (xb-pos xb))))
 
+  (defun emit-compare-eax (xb value)
+    "Emit the comparison of the byte in EAX with VALUE, for the jump after it."
+    (declare (type x64-buf xb)
+             (type (unsigned-byte 8) value))
+    ;; cmp eax, value
+    (xb-bytes* xb #x83 #xf8 value))
+
+  (defun emit-range-test (xb low span fail-label)
+    "Emit a jump to FAIL-LABEL unless the byte in EAX is in LOW to LOW + SPAN."
+    (declare (type x64-buf xb)
+             (type (unsigned-byte 7) low span))
+    (when (plusp low)
+      ;; sub eax, low
+      (xb-bytes* xb #x83 #xe8 low))
+    ;; cmp eax, span ; ja fail
+    (emit-compare-eax xb span)
+    (xb-jcc32 xb #x87 fail-label))
+
+  (defun emit-bit-test (xb bits jump fail-label)
+    "Emit a test of bit EAX of BITS, which is 64 bits, and a jump to FAIL-LABEL.
+JUMP is the jump that is taken if the bit is clear, #x83, or if it is set,
+#x82."
+    (declare (type x64-buf xb)
+             (type (unsigned-byte 64) bits)
+             (type (unsigned-byte 8) jump))
+    ;; mov r11, bits ; bt r11, rax
+    (xb-bytes* xb #x49 #xbb)
+    (xb-u64 xb bits)
+    (xb-bytes* xb #x49 #x0f #xa3 #xc3)
+    (xb-jcc32 xb jump fail-label))
+
+  (defun emit-halves-test (xb lo64 hi64 jump fail-label done labels)
+    "Emit the test of the byte in EAX, which is below 128, against a set in two
+halves: the bytes from 0, LO64, and from 64, HI64.  JUMP is as for
+EMIT-BIT-TEST.  The test of the right half ends by going to DONE, which the
+caller puts where the code goes on."
+    (declare (type x64-buf xb)
+             (type hash-table labels))
+    (let ((high (gensym "HI")))
+      ;; cmp eax, 64 ; jae high
+      (emit-compare-eax xb #x40)
+      (xb-jcc32 xb #x83 high)
+      (emit-bit-test xb lo64 jump fail-label)
+      (xb-jmp32 xb done)
+      (setf (gethash high labels) (xb-pos xb))
+      (emit-bit-test xb hi64 jump fail-label)))
+
+  (defun emit-positive-test (xb lo64 hi64 fail-label labels)
+    "Emit the test that the byte in EAX is in the set of LO64 and HI64, which
+is not negated.  Jump to FAIL-LABEL if it is not."
+    (declare (type x64-buf xb)
+             (type hash-table labels))
+    ;; cmp eax, 127 ; ja fail
+    (emit-compare-eax xb #x7f)
+    (xb-jcc32 xb #x87 fail-label)
+    (cond ((zerop hi64)
+           ;; cmp eax, 64 ; jae fail
+           (emit-compare-eax xb #x40)
+           (xb-jcc32 xb #x83 fail-label)
+           (emit-bit-test xb lo64 #x83 fail-label))
+          ((zerop lo64)
+           ;; cmp eax, 64 ; jb fail
+           (emit-compare-eax xb #x40)
+           (xb-jcc32 xb #x82 fail-label)
+           (emit-bit-test xb hi64 #x83 fail-label))
+          (t
+           (let ((done (gensym "OK")))
+             (emit-halves-test xb lo64 hi64 #x83 fail-label done labels)
+             (setf (gethash done labels) (xb-pos xb))))))
+
+  (defun emit-negated-test (xb lo64 hi64 fail-label labels)
+    "Emit the test that the byte in EAX is not in the set of LO64 and HI64.  A
+byte above 127 never is.  Jump to FAIL-LABEL if it is in the set."
+    (declare (type x64-buf xb)
+             (type hash-table labels))
+    (let ((done (gensym "OK")))
+      ;; cmp eax, 127 ; ja done
+      (emit-compare-eax xb #x7f)
+      (xb-jcc32 xb #x87 done)
+      (emit-halves-test xb lo64 hi64 #x82 fail-label done labels)
+      (setf (gethash done labels) (xb-pos xb))))
+
   (defun emit-charset-test (xb cs case-fold labels fail-label)
     "Test the byte in EAX against the ASCII set CS, and jump to FAIL-LABEL if it
 is not in it.  A set that is one range takes a subtraction and a comparison.
@@ -559,64 +641,18 @@ halves."
              (type hash-table labels))
     ;; The sets are 128-bit integers: their arithmetic is out of line.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let* ((raw-bits (cs-bits cs))
-           (bits (%fold-ascii-bits raw-bits case-fold))
+    (let* ((bits (%fold-ascii-bits (cs-bits cs) case-fold))
            (lo64 (ldb (byte 64 0) bits))
            (hi64 (ldb (byte 64 64) bits))
-           (neg (cs-negated cs))
-           (hi-lbl (gensym "HI"))
-           (ok-lbl (gensym "OK")))
-      (multiple-value-bind (rlo rspan)
-          (unless neg (%single-ascii-range bits))
-        (declare (type (or null (unsigned-byte 7)) rlo rspan))
-        (cond
-          (rlo
-           (when (plusp rlo)
-             (xb-bytes* xb #x83 #xe8 rlo))
-           (xb-bytes* xb #x83 #xf8 rspan)
-           (xb-jcc32 xb #x87 fail-label))
-          (neg
-           (xb-bytes* xb #x83 #xf8 #x7f)
-           (xb-jcc32 xb #x87 ok-lbl)
-           (xb-bytes* xb #x83 #xf8 #x40)
-           (xb-jcc32 xb #x83 hi-lbl)
-           (xb-bytes* xb #x49 #xbb) (xb-u64 xb lo64)
-           (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-           (xb-jcc32 xb #x82 fail-label)
-           (xb-jmp32 xb ok-lbl)
-           (setf (gethash hi-lbl labels) (xb-pos xb))
-           (xb-bytes* xb #x49 #xbb) (xb-u64 xb hi64)
-           (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-           (xb-jcc32 xb #x82 fail-label)
-           (setf (gethash ok-lbl labels) (xb-pos xb)))
-          (t
-           (xb-bytes* xb #x83 #xf8 #x7f)
-           (xb-jcc32 xb #x87 fail-label)
-           (cond
-             ((zerop hi64)
-              (xb-bytes* xb #x83 #xf8 #x40)
-              (xb-jcc32 xb #x83 fail-label)
-              (xb-bytes* xb #x49 #xbb) (xb-u64 xb lo64)
-              (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-              (xb-jcc32 xb #x83 fail-label))
-             ((zerop lo64)
-              (xb-bytes* xb #x83 #xf8 #x40)
-              (xb-jcc32 xb #x82 fail-label)
-              (xb-bytes* xb #x49 #xbb) (xb-u64 xb hi64)
-              (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-              (xb-jcc32 xb #x83 fail-label))
-             (t
-              (xb-bytes* xb #x83 #xf8 #x40)
-              (xb-jcc32 xb #x83 hi-lbl)
-              (xb-bytes* xb #x49 #xbb) (xb-u64 xb lo64)
-              (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-              (xb-jcc32 xb #x83 fail-label)
-              (xb-jmp32 xb ok-lbl)
-              (setf (gethash hi-lbl labels) (xb-pos xb))
-              (xb-bytes* xb #x49 #xbb) (xb-u64 xb hi64)
-              (xb-bytes* xb #x49 #x0f #xa3 #xc3)
-              (xb-jcc32 xb #x83 fail-label)
-              (setf (gethash ok-lbl labels) (xb-pos xb)))))))))
+           (negated (cs-negated cs)))
+      (multiple-value-bind (low span)
+          (unless negated (%single-ascii-range bits))
+        (cond (low
+               (emit-range-test xb low span fail-label))
+              (negated
+               (emit-negated-test xb lo64 hi64 fail-label labels))
+              (t
+               (emit-positive-test xb lo64 hi64 fail-label labels))))))
 
   (defun ascii-decides-p (op cs utf8)
     "True if the bits of CS decide any byte the opcode OP may find.
