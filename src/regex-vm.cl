@@ -292,111 +292,162 @@ edges of the text that ^ and $ see, and nothing is read at or after STOP."
      (fill registers -1 :end register-count)
      ,@body))
 
+;; WITH-VM-STACK is made from the functions below, one for each function that
+;; it defines.  Each returns the definition of a local function, to be
+;; compiled where the variables of the match are.  The stack has frames of
+;; choices, and of registers and counters that are to be restored.  A frame
+;; has its kind as the last word.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %vm-reserve-function ()
+    "Make room for SIZE more words on the stack, which grows if need be."
+    '(reserve (size)
+      (declare (type fixnum size))
+      (when (> (+ sp size) (length stack))
+        (when (> (length stack) +vm-stack-limit+)
+          (error "Stack overflow in regexp matcher"))
+        (let* ((kept *kept-stack*)
+               (bigger
+                 (if (and kept (> (length (the fixnum-vector (car kept)))
+                                  (length stack)))
+                     (car kept)
+                     (make-array (* 2 (length stack))
+                                 :element-type 'fixnum
+                                 :initial-element 0))))
+          (declare (type fixnum-vector bigger))
+          (when kept
+            (setf (car kept) bigger))
+          (replace bigger stack :end2 sp)
+          (setf stack bigger)))))
+
+  (defun %vm-push-choice-function ()
+    "Leave the instruction at ADDRESS as a choice to be run from POSITION."
+    '(push-choice (address position)
+      (declare (type fixnum address position))
+      (reserve 4)
+      (setf (aref stack sp) choice
+            (aref stack (+ sp 1)) position
+            (aref stack (+ sp 2)) address
+            (aref stack (+ sp 3)) +vm-frame-choice+
+            choice sp)
+      (incf sp 4)))
+
+  (defun %vm-save-register-function ()
+    "Keep the group NUMBER, to get it back if there is a choice to go to."
+    '(save-register (number)
+      (declare (type fixnum number))
+      (when (>= choice 0)
+        (reserve 4)
+        (setf (aref stack sp) (aref registers (* 2 number))
+              (aref stack (+ sp 1)) (aref registers (1+ (* 2 number)))
+              (aref stack (+ sp 2)) number
+              (aref stack (+ sp 3)) +vm-frame-register+)
+        (incf sp 4))))
+
+  (defun %vm-save-counter-function ()
+    "Keep the counter NUMBER, to get it back if there is a choice to go to."
+    '(save-counter (number)
+      (declare (type fixnum number))
+      (when (>= choice 0)
+        (reserve 3)
+        (setf (aref stack sp) (aref counters number)
+              (aref stack (+ sp 1)) number
+              (aref stack (+ sp 2)) +vm-frame-counter+)
+        (incf sp 3))))
+
+  (defun %vm-loop-found-function ()
+    "True if the choices at this position have one for the instruction at
+ADDRESS."
+    '(loop-found-p (address)
+      (declare (type fixnum address))
+      (loop with frame of-type fixnum = choice
+            while (and (>= frame 0) (= (aref stack (+ frame 1)) pos))
+            do (when (= (aref stack (+ frame 2)) address)
+                 (return t))
+               (setf frame (aref stack frame)))))
+
+  (defun %vm-triedp-function ()
+    "True if the choice of this instruction at this position has been taken
+before.  If not, it is marked as taken."
+    '(triedp ()
+      ;; was the choice of this instruction at this position taken
+      (let ((key (+ (the fixnum (* (- pos start) (length ops))) pc))
+            (bits memo))
+        (declare (type fixnum key)
+                 (type simple-bit-vector bits))
+        (when (>= key (length bits))
+          (let ((bigger (make-array (max (* 2 (length bits)) (1+ key))
+                                    :element-type 'bit
+                                    :initial-element 0)))
+            (setf bits (replace bigger bits)
+                  memo bits)
+            (when *kept-memo*
+              (setf (car *kept-memo*) bits))))
+        (let ((kept *kept-memo*))
+          (when (and kept (> key (the fixnum (cdr kept))))
+            (setf (cdr kept) key)))
+        (prog1 (= (sbit bits key) 1)
+          (setf (sbit bits key) 1)))))
+
+  (defun %vm-restore-register-function ()
+    "Take a frame of a register off the stack and put the register back."
+    '(restore-register ()
+      (decf sp 4)
+      (let ((number (aref stack (+ sp 2))))
+        (setf (aref registers (* 2 number)) (aref stack sp)
+              (aref registers (1+ (* 2 number))) (aref stack (+ sp 1))))))
+
+  (defun %vm-restore-counter-function ()
+    "Take a frame of a counter off the stack and put the counter back."
+    '(restore-counter ()
+      (decf sp 3)
+      (setf (aref counters (aref stack (+ sp 1))) (aref stack sp))))
+
+  (defun %vm-resume-choice-function ()
+    "Take a frame of a choice off the stack and go on from it.  Return false
+if the choice is nothing to run."
+    '(resume-choice ()
+      (decf sp 4)
+      (let* ((address (aref stack (+ sp 2)))
+             (position (aref stack (+ sp 1)))
+             (word (aref ops address))
+             (op (re-word-op word)))
+        (setf choice (aref stack sp)
+              pos position)
+        (cond
+          ((= op +re-no-op+) nil)
+          ((= op +re-counter-loop+)
+           (setf pc (+ address (re-signed-32 (aref ops (+ address 3)))))
+           t)
+          (t
+           (when (= op +re-on-failure-jump-nastyloop+)
+             (push-choice (1- address) position))
+           (setf pc (+ address (re-word-operand word)))
+           t)))))
+
+  (defun %vm-backtrack-function ()
+    "Take the frames off the stack until a choice can be run.  Return false
+if there is none."
+    '(backtrack ()
+      (loop for tag of-type fixnum = (if (zerop sp)
+                                         (return nil)
+                                         (aref stack (1- sp)))
+            do (cond ((= tag +vm-frame-register+) (restore-register))
+                     ((= tag +vm-frame-counter+) (restore-counter))
+                     ((resume-choice) (return t)))))))
+
 (defmacro with-vm-stack (&body body)
   "Define the functions that change the stack and backtrack."
-  `(labels ((reserve (size)
-              (declare (type fixnum size))
-              (when (> (+ sp size) (length stack))
-                (when (> (length stack) +vm-stack-limit+)
-                  (error "Stack overflow in regexp matcher"))
-                (let* ((kept *kept-stack*)
-                       (bigger
-                         (if (and kept (> (length (the fixnum-vector (car kept)))
-                                          (length stack)))
-                             (car kept)
-                             (make-array (* 2 (length stack))
-                                         :element-type 'fixnum
-                                         :initial-element 0))))
-                  (declare (type fixnum-vector bigger))
-                  (when kept
-                    (setf (car kept) bigger))
-                  (replace bigger stack :end2 sp)
-                  (setf stack bigger))))
-            (push-choice (address position)
-              (declare (type fixnum address position))
-              (reserve 4)
-              (setf (aref stack sp) choice
-                    (aref stack (+ sp 1)) position
-                    (aref stack (+ sp 2)) address
-                    (aref stack (+ sp 3)) +vm-frame-choice+
-                    choice sp)
-              (incf sp 4))
-            (save-register (number)
-              (declare (type fixnum number))
-              (when (>= choice 0)
-                (reserve 4)
-                (setf (aref stack sp) (aref registers (* 2 number))
-                      (aref stack (+ sp 1)) (aref registers (1+ (* 2 number)))
-                      (aref stack (+ sp 2)) number
-                      (aref stack (+ sp 3)) +vm-frame-register+)
-                (incf sp 4)))
-            (save-counter (number)
-              (declare (type fixnum number))
-              (when (>= choice 0)
-                (reserve 3)
-                (setf (aref stack sp) (aref counters number)
-                      (aref stack (+ sp 1)) number
-                      (aref stack (+ sp 2)) +vm-frame-counter+)
-                (incf sp 3)))
-            (loop-found-p (address)
-              (declare (type fixnum address))
-              (loop with frame of-type fixnum = choice
-                    while (and (>= frame 0) (= (aref stack (+ frame 1)) pos))
-                    do (when (= (aref stack (+ frame 2)) address)
-                         (return t))
-                       (setf frame (aref stack frame))))
-            (triedp ()
-              ;; was the choice of this instruction at this position taken
-              (let ((key (+ (the fixnum (* (- pos start) (length ops))) pc))
-                    (bits memo))
-                (declare (type fixnum key)
-                         (type simple-bit-vector bits))
-                (when (>= key (length bits))
-                  (let ((bigger (make-array (max (* 2 (length bits)) (1+ key))
-                                            :element-type 'bit
-                                            :initial-element 0)))
-                    (setf bits (replace bigger bits)
-                          memo bits)
-                    (when *kept-memo*
-                      (setf (car *kept-memo*) bits))))
-                (let ((kept *kept-memo*))
-                  (when (and kept (> key (the fixnum (cdr kept))))
-                    (setf (cdr kept) key)))
-                (prog1 (= (sbit bits key) 1)
-                  (setf (sbit bits key) 1))))
-            (restore-register ()
-              (decf sp 4)
-              (let ((number (aref stack (+ sp 2))))
-                (setf (aref registers (* 2 number)) (aref stack sp)
-                      (aref registers (1+ (* 2 number))) (aref stack (+ sp 1)))))
-            (restore-counter ()
-              (decf sp 3)
-              (setf (aref counters (aref stack (+ sp 1))) (aref stack sp)))
-            (resume-choice ()
-              (decf sp 4)
-              (let* ((address (aref stack (+ sp 2)))
-                     (position (aref stack (+ sp 1)))
-                     (word (aref ops address))
-                     (op (re-word-op word)))
-                (setf choice (aref stack sp)
-                      pos position)
-                (cond
-                  ((= op +re-no-op+) nil)
-                  ((= op +re-counter-loop+)
-                   (setf pc (+ address (re-signed-32 (aref ops (+ address 3)))))
-                   t)
-                  (t
-                   (when (= op +re-on-failure-jump-nastyloop+)
-                     (push-choice (1- address) position))
-                   (setf pc (+ address (re-word-operand word)))
-                   t))))
-            (backtrack ()
-              (loop for tag of-type fixnum = (if (zerop sp)
-                                                 (return nil)
-                                                 (aref stack (1- sp)))
-                    do (cond ((= tag +vm-frame-register+) (restore-register))
-                             ((= tag +vm-frame-counter+) (restore-counter))
-                             ((resume-choice) (return t))))))
+  `(labels (,(%vm-reserve-function)
+            ,(%vm-push-choice-function)
+            ,(%vm-save-register-function)
+            ,(%vm-save-counter-function)
+            ,(%vm-loop-found-function)
+            ,(%vm-triedp-function)
+            ,(%vm-restore-register-function)
+            ,(%vm-restore-counter-function)
+            ,(%vm-resume-choice-function)
+            ,(%vm-backtrack-function))
      ,@body))
 
 (declaim (inline %valid-run-end))
