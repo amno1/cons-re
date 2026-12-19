@@ -160,15 +160,12 @@ CONS_RE_NO_JIT does the same when it is set.")
     "Return a set of the ASCII characters for which PRED is true, or of the
 others if NEGATED."
     (declare (type function pred))
-    ;; The sets are 128-bit integers: their arithmetic is out of line.
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let ((lo 0) (hi 0))
+    (let ((set (make-ascii-set)))
       (dotimes (c 128)
         (when (funcall pred c)
-          (if (< c 64)
-              (setf lo (logior lo (ash 1 c)))
-              (setf hi (logior hi (ash 1 (- c 64)))))))
-      (make-re-charset :lo lo :hi hi :negated negated)))
+          (ascii-set-add set c)))
+      (make-re-charset :lo (ascii-set-lo set) :hi (ascii-set-hi set)
+                       :negated negated)))
 
   (defparameter *jit-ascii-word-cs*
     (%make-static-ascii-charset (lambda (c) (word-code-p c nil)) nil))
@@ -598,6 +595,7 @@ caller puts where the code goes on."
       (setf (gethash high labels) (xb-pos xb))
       (emit-bit-test xb hi64 jump fail-label)))
 
+  (declaim (inline emit-positive-test emit-negated-test))
   (defun emit-positive-test (xb lo64 hi64 fail-label labels)
     "Emit the test that the byte in EAX is in the set of LO64 and HI64, which
 is not negated.  Jump to FAIL-LABEL if it is not."
@@ -645,11 +643,9 @@ halves."
     (declare (type x64-buf xb)
              (type re-charset cs)
              (type hash-table labels))
-    ;; The sets are 128-bit integers: their arithmetic is out of line.
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
     (let* ((bits (%fold-ascii-bits (cs-bits cs) case-fold))
-           (lo64 (ldb (byte 64 0) bits))
-           (hi64 (ldb (byte 64 64) bits))
+           (lo64 (ascii-set-lo bits))
+           (hi64 (ascii-set-hi bits))
            (negated (cs-negated cs)))
       (multiple-value-bind (low span)
           (unless negated (%single-ascii-range bits))
@@ -857,21 +853,20 @@ set.  Else return nil."
 BITS, which is a set of ASCII bytes.  It may be a string, or a set."
     (declare (type u32-vector ops)
              (type simple-vector consts)
-             (type fixnum pc))
-    ;; The sets are 128-bit integers: their arithmetic is out of line.
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+             (type fixnum pc)
+             (type ascii-set bits))
     (let* ((word (aref ops pc))
            (op (re-word-op word))
            (a (re-word-operand word)))
       (if (= op +re-exactn+)
           (let ((lit (the ub8-vector (svref consts a))))
             (and (plusp (length lit))
-                 (or (>= (aref lit 0) 128)
-                     (not (logbitp (aref lit 0) bits)))))
+                 (not (ascii-set-member-p bits (aref lit 0)))))
           (let ((cs (%jit-pos-ascii-cs op a consts utf8)))
             (and cs
-                 (zerop (logand bits (%fold-ascii-bits (cs-bits cs)
-                                                       case-fold))))))))
+                 (ascii-set-empty-p
+                  (ascii-set-intersection
+                   bits (%fold-ascii-bits (cs-bits cs) case-fold))))))))
 
   (defun %jit-beg-unused-p (ops pc nops)
     "True if no instruction from PC on looks at BEG, which the code gives up
@@ -897,12 +892,11 @@ run ended.  The caller goes on at p + 1.  Else return nil."
     (declare (type u32-vector ops)
              (type simple-vector consts)
              (type fixnum nops))
-    ;; The sets are 128-bit integers: their arithmetic is out of line.
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
     (let* ((pc (%jit-skip-ops ops 0 nops nil))
            (cs (and (< (+ pc 2) nops)
                     (%jit-leading-set ops pc consts utf8)))
            (after (%jit-skip-ops ops (+ pc 2) nops t)))
+      (declare (type (unsigned-byte 32) pc after))
       (and cs
            (< after nops)
            (%jit-starts-outside-p ops after consts utf8

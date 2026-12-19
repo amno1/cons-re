@@ -444,20 +444,17 @@ classes and the number of classes.  Class 0 is for all the other bytes."
 (defun %first-bytes (strings case-fold)
   "Return a prefilter for the first bytes of STRINGS, or nil if there are
 more than four of them."
-  (declare (type list strings)
-           ;; a set of bytes is an integer of 128 bits
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((bits 0))
-    (declare (type (unsigned-byte 128) bits))
+  (declare (type list strings))
+  (let ((bits (make-ascii-set)))
     (dolist (string strings)
       (let ((byte (aref (the ub8-vector string) 0)))
         (when (>= byte 128)
           (return-from %first-bytes nil))
-        (setf bits (logior bits (ash 1 byte)))
+        (ascii-set-add bits byte)
         (when (and case-fold (<= 97 byte 122))
-          (setf bits (logior bits (ash 1 (- byte 32))))))
+          (ascii-set-add bits (- byte 32))))
       ;; no prefilter looks for more than four bytes, counting both cases
-      (when (> (logcount bits) 4)
+      (when (> (ascii-set-count bits) 4)
         (return-from %first-bytes nil)))
     (let ((found (set-prefilter bits nil case-fold)))
       (and (member (pf-kind found) '(:byte :bytes2 :bytes4))

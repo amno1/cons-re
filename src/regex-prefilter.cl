@@ -277,16 +277,12 @@ nil.  Every branch has to begin with a string."
 ;; node may match without reading anything, in which case the node after it
 ;; can begin the match too.
 
-(defconstant +all-ascii-bits+ (1- (ash 1 128)))
-
 (declaim (inline code-bits))
 (defun code-bits (codes)
-  "Return the integer that has a bit set for each of the ASCII CODES."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set 0))
+  "Return a new ASCII-SET of the ASCII CODES."
+  (let ((set (make-ascii-set)))
     (dolist (code codes set)
-      (setf set (logior set (ash 1 code))))))
+      (ascii-set-add set code))))
 
 (defun charset-matches-ascii-p (charset code case-fold utf8)
   "True if CHARSET holds the ASCII character CODE, not looking at negation."
@@ -300,24 +296,22 @@ nil.  Every branch has to begin with a string."
                                     (and case-fold
                                          (char-class-p folded class utf8)))))))))
 
-(declaim (ftype (function (t t t) (values (unsigned-byte 128) t t &optional))
+(declaim (ftype (function (t t t) (values ascii-set t t &optional))
                 charset-first-set char-first-set syntax-first-set
                 seq-first-set alt-first-set)
          (ftype (function (cons t t)
-                          (values (unsigned-byte 128) t t &optional))
+                          (values ascii-set t t &optional))
                 first-set))
 
 (defun charset-first-set (charset case-fold utf8)
   "Return the values of FIRST-SET for a set of characters."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (loop with set = 0
+  (loop with set = (make-ascii-set)
         with mask = (cs-class-mask charset)
         with negated = (cs-negated charset)
         for code below 128
         for held = (charset-matches-ascii-p charset code case-fold utf8)
         when (if negated (not held) held)
-          do (setf set (logior set (ash 1 code)))
+          do (ascii-set-add set code)
         finally (return (values set
                                 (or negated
                                     (plusp (length (cs-ranges charset)))
@@ -334,7 +328,7 @@ nil.  Every branch has to begin with a string."
                      (or (>= code 128) (>= folded 128))
                      nil)))
           ((>= folded 128)
-           (values 0 t nil))
+           (values (make-ascii-set) t nil))
           (t
            (values (code-bits (list folded)) nil nil)))))
 
@@ -342,28 +336,24 @@ nil.  Every branch has to begin with a string."
   "Return the values of FIRST-SET for a syntax class, such as \\w, or for what
 is not in it if NEGATED."
   (declare (type fixnum class))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (loop with set = 0
+  (loop with set = (make-ascii-set)
         for code below 128
         for of-class = (if (= class +sword+)
                            (word-code-p code utf8)
                            (space-code-p code utf8))
         when (if negated (not of-class) of-class)
-          do (setf set (logior set (ash 1 code)))
+          do (ascii-set-add set code)
         finally (return (values set (or utf8 negated) nil))))
 
 (defun seq-first-set (nodes case-fold utf8)
   "Return the values of FIRST-SET for NODES in sequence.  The first node
 counts, and so does each one after a node that may read nothing."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set 0)
+  (let ((set (make-ascii-set))
         (others nil))
     (dolist (node nodes (values set others t))
       (multiple-value-bind (node-set node-others node-null)
           (first-set node case-fold utf8)
-        (setf set (logior set node-set)
+        (setf set (ascii-set-union set node-set)
               others (or others node-others))
         (unless node-null
           (return (values set others nil)))))))
@@ -371,15 +361,13 @@ counts, and so does each one after a node that may read nothing."
 (defun alt-first-set (nodes case-fold utf8)
   "Return the values of FIRST-SET for a choice between NODES.  A match can
 begin as any of them does."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set 0)
+  (let ((set (make-ascii-set))
         (others nil)
         (nullable nil))
     (dolist (node nodes (values set others nullable))
       (multiple-value-bind (node-set node-others node-null)
           (first-set node case-fold utf8)
-        (setf set (logior set node-set)
+        (setf set (ascii-set-union set node-set)
               others (or others node-others)
               nullable (or nullable node-null))))))
 
@@ -389,12 +377,12 @@ begin with a character that is not ASCII, and whether it may be empty."
   (declare (type cons node))
   (ecase (first node)
     (:char (char-first-set (second node) case-fold utf8))
-    (:any (values +all-ascii-bits+ t nil))
+    (:any (values (ascii-set-all) t nil))
     (:set (charset-first-set (second node) case-fold utf8))
     (:syntax (syntax-first-set (second node) nil utf8))
     (:not-syntax (syntax-first-set (second node) t utf8))
-    ((:assert :empty) (values 0 nil t))
-    (:backref (values +all-ascii-bits+ t t))
+    ((:assert :empty) (values (make-ascii-set) nil t))
+    (:backref (values (ascii-set-all) t t))
     (:group (first-set (third node) case-fold utf8))
     (:seq (seq-first-set (rest node) case-fold utf8))
     (:alt (alt-first-set (rest node) case-fold utf8))
@@ -431,21 +419,20 @@ Two of its bytes that are rare in text are kept, to be checked first."
                          :case-fold case-fold))))
 
 (defun set-prefilter (set others case-fold)
-  "Return the prefilter for the bytes in SET, an integer with a bit for each
-ASCII byte that a match can begin with.  OTHERS is true if a character that is
-not ASCII can too, and then there is none.  Up to four bytes are looked for
-one by one, and up to +RE-ASCII-LUT-LIMIT+ with a table."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  "Return the prefilter for the bytes in SET, an ASCII-SET of the ASCII bytes
+that a match can begin with.  OTHERS is true if a character that is not ASCII
+can too, and then there is none.  Up to four bytes are looked for one by one,
+and up to +RE-ASCII-LUT-LIMIT+ with a table."
+  (declare (type ascii-set set))
   (flet ((made (&rest arguments)
            (apply #'make-re-prefilter :case-fold case-fold arguments)))
-    (let ((count (logcount set)))
+    (let ((count (ascii-set-count set)))
       (cond (others
              (made :kind :none))
             ((<= 1 count 4)
              (made :kind (case count (1 :byte) (2 :bytes2) (t :bytes4))
                    :lit (coerce (loop for code below 128
-                                      when (logbitp code set)
+                                      when (ascii-set-member-p set code)
                                         collect code)
                                 'ub8-vector)))
             ((<= count +re-ascii-lut-limit+)
@@ -477,13 +464,11 @@ ranges, and no class that has characters that are not ASCII."
                             (logior (ash 1 4) (ash 1 11) (ash 1 12)))))))
 
 (defun %set-node-bits (node case-fold utf8)
-  "The ASCII bits of NODE if it is one character of a set, or nil."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  "The ASCII-SET of NODE if it is one character of a set, or nil."
   (case (first node)
     (:char (let ((code (second node)))
              (and (typep code '(integer 0 127))
-                  (%fold-ascii-bits (ash 1 code) case-fold))))
+                  (%fold-ascii-bits (ascii-set-of code) case-fold))))
     (:set (let ((cs (second node)))
             (and (not (cs-negated cs))
                  (%ascii-only-charset-p cs utf8)
@@ -491,17 +476,16 @@ ranges, and no class that has characters that are not ASCII."
                                    case-fold))))))
 
 (defun %fold-ascii-bits (bits case-fold)
-  "Return BITS, with the other case of each letter in it too if CASE-FOLD."
-  (declare (type (unsigned-byte 128) bits))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  "Return BITS, with the other case of each letter in it too if CASE-FOLD.
+The result may be BITS itself, so do not change it."
+  (declare (type ascii-set bits))
   (if (not case-fold)
       bits
-      (let ((out bits))
+      (let ((out (make-ascii-set (ascii-set-lo bits) (ascii-set-hi bits))))
         (dotimes (code 128 out)
-          (when (logbitp code bits)
+          (when (ascii-set-member-p bits code)
             (dolist (twin (unfold-ascii-codes (fold-code code t nil)))
-              (setf out (logior out (ash 1 twin)))))))))
+              (ascii-set-add out twin)))))))
 
 (defun lead-cs-literal-prefilter (items case-fold utf8 delim)
   "Return a :lead-cs-literal prefilter if ITEMS are a run of one set, a
@@ -512,8 +496,6 @@ set, as in [a-z]+=[0-9]+.  Else return nil."
   ;; back from it.  That is cheaper than looking for the run, which most
   ;; text has a lot of.  The set must not take the line delimiter, so that the
   ;; run stays in one line.
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((cs nil)
         (lead-min 0)
         (rest nil))
@@ -547,25 +529,29 @@ set, as in [a-z]+=[0-9]+.  Else return nil."
                (%ascii-only-charset-p cs utf8))
       (let* ((codes (loop while (and rest (char-item-p (first rest)))
                           collect (second (pop rest))))
-             (vec (make-literal codes case-fold utf8)))
+             (vec (the ub8-vector (make-literal codes case-fold utf8))))
         (when (and (plusp (length vec))
-                   (not (and case-fold (some (lambda (b) (>= b 128)) vec))))
+                   (not (and case-fold
+                             (some (lambda (b)
+                                     (>= (the (unsigned-byte 8) b) 128))
+                                   vec))))
           (let* ((raw-bits (cs-bits cs))
                  (bits (%fold-ascii-bits raw-bits case-fold))
                  (b0 (aref vec 0)))
-            (when (and (plusp bits)
-                       (not (logbitp delim bits))
-                       (or (>= b0 128) (not (logbitp b0 bits))))
+            (when (and (not (ascii-set-empty-p bits))
+                       (not (ascii-set-member-p bits delim))
+                       (not (ascii-set-member-p bits b0)))
               (multiple-value-bind (rare-a rare-b) (rarest-two vec)
-                (make-re-prefilter :kind :lead-cs-literal
-                                   :offset 0
-                                   :lit vec
-                                   :rare-a rare-a
-                                   :rare-b rare-b
-                                   :lead-lo (ldb (byte 64 0) bits)
-                                   :lead-hi (ldb (byte 64 64) bits)
-                                   :lead-min lead-min
-                                   :case-fold case-fold)))))))))
+                (let ((pf (make-re-prefilter :kind :lead-cs-literal
+                                             :offset 0
+                                             :lit vec
+                                             :rare-a rare-a
+                                             :rare-b rare-b
+                                             :lead-min lead-min
+                                             :case-fold case-fold)))
+                  (setf (pf-lead-lo pf) (ascii-set-lo bits)
+                        (pf-lead-hi pf) (ascii-set-hi bits))
+                  pf)))))))))
 
 (defun make-prefilter (regexp set others nullable)
   "Return the prefilter of REGEXP.  SET, OTHERS and NULLABLE are what FIRST-SET
@@ -599,10 +585,9 @@ match the empty string can have no prefilter, as every position is a match."
 (defun set-fastmap (regexp set others nullable)
   "Keep what FIRST-SET says about REGEXP in its slots, with the set as two
 64 bit halves."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (setf (re-fastmap-lo regexp) (ldb (byte 64 0) set)
-        (re-fastmap-hi regexp) (ldb (byte 64 64) set)
+  (declare (type ascii-set set))
+  (setf (re-fastmap-lo regexp) (ascii-set-lo set)
+        (re-fastmap-hi regexp) (ascii-set-hi set)
         (re-fastmap-non-ascii regexp) (and others t)
         (re-can-be-null regexp) (and nullable t)))
 
@@ -623,8 +608,6 @@ It is nil also where the prefilter of REGEXP already looks for a string."
 (defun analyze-regexp (regexp)
   "Work out the fastmap, the prefilter and the required string of REGEXP, and
 keep them in it.  Return REGEXP."
-  ;; SET-FASTMAP is inlined here and splits a 128-bit integer.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (multiple-value-bind (set others nullable)
       (first-set (re-ast regexp) (re-case-fold regexp) (re-utf8 regexp))
     (set-fastmap regexp set others nullable)
@@ -652,6 +635,7 @@ keep them in it.  Return REGEXP."
 ;; A run never goes over the line delimiter, so that a match stays in one line.
 
 ;; The 64-bit slots are boxed when read through their accessors.
+(declaim (inline make-charset-run))
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
 (defstruct (charset-run (:conc-name cr-) (:copier nil))
   ;; :range, :range2, :pos-lut, :neg-bytes2, :neg-range, :neg-lut, or :utf8-syntax
@@ -679,8 +663,6 @@ keep them in it.  Return REGEXP."
 of classes and ASCII characters, or its negation, with no ranges and no
 groups.  Return nil if REGEXP is not such a run.  ASCII bytes are decided
 with a table, and other characters one by one, by their class."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) line-delim))
   (let ((ops (re-ops regexp))
@@ -698,25 +680,24 @@ with a table, and other characters one by one, by their class."
                    (zerop (length (cs-ranges cs)))
                    (plusp (cs-class-mask cs)))
           (let* ((neg (cs-negated cs))
-                 (bits (logandc2 (if neg
-                                     (logxor (cs-bits cs) +all-ascii-bits+)
-                                     (cs-bits cs))
-                                 (ash 1 line-delim))))
+                 (bits (ascii-set-without
+                        (if neg
+                            (ascii-set-complement (cs-bits cs))
+                            (cs-bits cs))
+                        line-delim)))
             (multiple-value-bind (low high) (build-nibble-luts bits)
               (make-charset-run :kind :utf8-syntax
                                 :delim line-delim
                                 :lut-wide (widen-nibble-luts low high)
                                 :utf8-syntax (if neg :not-classes :classes)
                                 :class-mask (cs-class-mask cs)
-                                :ascii-lo (ldb (byte 64 0) bits)
-                                :ascii-hi (ldb (byte 64 64) bits)))))))))
+                                :ascii-lo (ascii-set-lo bits)
+                                :ascii-hi (ascii-set-hi bits)))))))))
 
 (defun %build-utf8-syntax-run (regexp line-delim)
   "Return a CHARSET-RUN for UTF-8 \\w+, \\W+, \\s+ and \\S+ with no groups, or
 nil if REGEXP is not one of those.  ASCII bytes are decided with a table, and
 other characters one by one."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) line-delim))
   (let ((ops (re-ops regexp)))
@@ -738,30 +719,28 @@ other characters one by one."
                  (mode (if word-p
                            (if neg :not-word :word)
                            (if neg :not-space :space)))
-                 (bits 0))
+                 (bits (make-ascii-set)))
             (dotimes (code 128)
               (let ((in-class (if word-p
                                   (word-code-p code nil)
                                   (space-code-p code nil))))
                 (when (if neg (not in-class) in-class)
-                  (setf bits (logior bits (ash 1 code))))))
+                  (ascii-set-add bits code))))
             ;; Never consume LINE-DELIM across record boundaries.
-            (setf bits (logandc2 bits (ash 1 line-delim)))
+            (setf bits (ascii-set-without bits line-delim))
             (multiple-value-bind (low high) (build-nibble-luts bits)
               (make-charset-run :kind :utf8-syntax
                                 :delim line-delim
                                 :lut-wide (widen-nibble-luts low high)
                                 :utf8-syntax mode
-                                :ascii-lo (ldb (byte 64 0) bits)
-                                :ascii-hi (ldb (byte 64 64) bits)))))))))
+                                :ascii-lo (ascii-set-lo bits)
+                                :ascii-hi (ascii-set-hi bits)))))))))
 
 (defun extract-charset-run-spec (regexp)
   "If REGEXP is a run of ASCII characters of one set with no groups, return the
 bits of the set and whether it is negated.  Else return nil.  The set may be
 [cs]+, [cs][cs]*, a single byte repeated such as a+, or \\w+, \\W+, \\s+ or
 \\S+ when bytes are not read as UTF-8."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp))
   (let ((ops (re-ops regexp))
         (consts (re-consts regexp))
@@ -795,21 +774,21 @@ bits of the set and whether it is negated.  Else return nil.  The set may be
                       (not (cs-negated cs1))
                       (zerop (length (cs-ranges cs1)))
                       (zerop (cs-class-mask cs1))
-                      (= (cs-bits cs1)
-                         (ash 1 (aref lit 0))))
-             (values (%fold-ascii-bits (ash 1 (aref lit 0)) case-fold) nil))))
+                      (ascii-set= (cs-bits cs1) (ascii-set-of (aref lit 0))))
+             (values (%fold-ascii-bits (ascii-set-of (aref lit 0)) case-fold)
+                     nil))))
         ;; C-locale \w+, \W+, \s+, \S+
         ((and (not utf8)
               (= a0 a1)
               (or (and (= op0 +re-syntaxspec+) (= op1 +re-skip-syntax+))
                   (and (= op0 +re-notsyntaxspec+) (= op1 +re-skip-notsyntax+))))
-         (let ((bits 0)
+         (let ((bits (make-ascii-set))
                (neg (= op0 +re-notsyntaxspec+)))
            (dotimes (code 128)
              (when (if (= a0 +sword+)
                        (word-code-p code nil)
                        (space-code-p code nil))
-               (setf bits (logior bits (ash 1 code)))))
+               (ascii-set-add bits code)))
            (values bits neg)))
         (t
          (values nil nil))))))
@@ -817,33 +796,27 @@ bits of the set and whether it is negated.  Else return nil.  The set may be
 (defun %single-ascii-range (bits)
   "If BITS is one range of bytes with none left out, return where it begins
 and how many bytes after the first it has."
-  (declare (type (unsigned-byte 128) bits))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when (plusp bits)
-    (let* ((lo (1- (integer-length (logand bits (- bits)))))
-           (hi (1- (integer-length bits)))
-           (span (- hi lo)))
-      (when (= (logcount bits) (1+ span))
+  (declare (type ascii-set bits))
+  (unless (ascii-set-empty-p bits)
+    (let* ((lo (ascii-set-first bits))
+           (span (- (ascii-set-last bits) lo)))
+      (when (= (ascii-set-count bits) (1+ span))
         (values lo span)))))
 
 (defun %two-ascii-ranges (bits)
   "If BITS is two ranges of bytes, return where each begins and how many bytes
 after the first it has."
-  (declare (type (unsigned-byte 128) bits))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when (plusp bits)
-    (let* ((lo0 (1- (integer-length (logand bits (- bits)))))
-           (hi0 (loop for k from lo0 below 128
-                      while (logbitp k bits)
-                      finally (return (1- k))))
-           (span0 (- hi0 lo0))
-           (mask0 (ash (1- (ash 1 (1+ span0))) lo0))
-           (rem (logandc2 bits mask0)))
-      (multiple-value-bind (lo1 span1) (%single-ascii-range rem)
-        (when lo1
-          (values lo0 span0 lo1 span1))))))
+  (declare (type ascii-set bits))
+  (unless (ascii-set-empty-p bits)
+    (loop with lo0 = (ascii-set-first bits)
+          with rem = (make-ascii-set (ascii-set-lo bits) (ascii-set-hi bits))
+          for k from lo0 below 128
+          while (ascii-set-member-p bits k)
+          do (ascii-set-remove rem k)
+          finally (let ((span0 (- k lo0 1)))
+                    (multiple-value-bind (lo1 span1) (%single-ascii-range rem)
+                      (when lo1
+                        (return (values lo0 span0 lo1 span1))))))))
 
 (defun build-charset-run (regexp line-delim)
   "Return a CHARSET-RUN for REGEXP if it is one run of a set, else nil.  A run
@@ -859,14 +832,12 @@ does not go over the line delimiter LINE-DELIM."
 (defun %charset-run-from-bits (bits negated-p line-delim)
   "Return the CHARSET-RUN of the ASCII BITS, or of the bytes that are not in
 them if NEGATED-P, or nil if the run would be empty."
-  (declare (type (unsigned-byte 128) bits))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (declare (type (unsigned-byte 8) line-delim))
+  (declare (type ascii-set bits)
+           (type (unsigned-byte 8) line-delim))
   (progn
     (if (not negated-p)
-        (let ((match-bits (logandc2 bits (ash 1 line-delim))))
-          (when (zerop match-bits)
+        (let ((match-bits (ascii-set-without bits line-delim)))
+          (when (ascii-set-empty-p match-bits)
             (return-from %charset-run-from-bits nil))
           (multiple-value-bind (lo0 span0) (%single-ascii-range match-bits)
             (when lo0
@@ -884,17 +855,18 @@ them if NEGATED-P, or nil if the run would be empty."
                               :delim line-delim
                               :lut-wide (widen-nibble-luts low high))))
         ;; Negated ASCII-only set: stop bytes are BITS U {LINE-DELIM}.
-        (let* ((stop-bits (logior bits (ash 1 line-delim)))
-               (cnt (logcount stop-bits)))
-          (when (<= cnt 2)
-            (let* ((b0 (1- (integer-length (logand stop-bits (- stop-bits)))))
-                   (rem (logandc2 stop-bits (ash 1 b0)))
-                   (b1 (if (plusp rem)
-                           (1- (integer-length (logand rem (- rem))))
-                           b0)))
+        (let* ((stops (sort (adjoin line-delim
+                                    (loop for code below 128
+                                          when (ascii-set-member-p bits code)
+                                            collect code))
+                            #'<))
+               (stop-bits (ascii-set-with bits line-delim)))
+          (when (<= (length stops) 2)
+            (let ((b0 (first stops))
+                  (b1 (or (second stops) (first stops))))
               (return-from %charset-run-from-bits
                 (make-charset-run :kind :neg-bytes2 :b0 b0 :b1 b1 :delim line-delim))))
-          (let ((other-bits (logandc2 bits (ash 1 line-delim))))
+          (let ((other-bits (ascii-set-without bits line-delim)))
             (multiple-value-bind (lo0 span0) (%single-ascii-range other-bits)
               (when lo0
                 (return-from %charset-run-from-bits
@@ -908,12 +880,11 @@ them if NEGATED-P, or nil if the run would be empty."
 (defun %build-syntax-stop-lut (pred)
   "Return a table of the ASCII bytes for which PRED is false, which are the
 ones that end a run of \\w, \\s and the like."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((stop-bits 0))
+  (declare (type function pred))
+  (let ((stop-bits (make-ascii-set)))
     (dotimes (code 128)
       (unless (funcall pred code nil)
-        (setf stop-bits (logior stop-bits (ash 1 code)))))
+        (ascii-set-add stop-bits code)))
     (multiple-value-bind (lo hi) (build-nibble-luts stop-bits)
       (widen-nibble-luts lo hi))))
 
@@ -932,6 +903,7 @@ ones that end a run of \\w, \\s and the like."
 ;; least MIN-PREFIX of them.
 
 ;; The 64-bit slots are boxed when read through their accessors.
+(declaim (inline make-eol-suffix))
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
 (defstruct (eol-suffix (:conc-name es-) (:copier nil))
   (lit (make-array 0 :element-type '(unsigned-byte 8)) :type ub8-vector)
@@ -948,8 +920,6 @@ ones that end a run of \\w, \\s and the like."
   "Return the bits of the ASCII bytes that the node NODE takes, or nil if it
 may take others, or the line delimiter DELIM.  NODE is a character, a set that
 is not negated, or in the C locale a syntax class."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((raw-bits
           (case (first node)
             (:set
@@ -959,17 +929,18 @@ is not negated, or in the C locale a syntax class."
             (:char
              (let ((code (the fixnum (second node))))
                (when (< code 128)
-                 (ash 1 code))))
+                 (ascii-set-of code))))
             (:syntax
              (when (not utf8)
-               (let ((bits 0) (cls (second node)))
+               (let ((bits (make-ascii-set)) (cls (the fixnum (second node))))
                  (dotimes (c 128 bits)
                    (when (if (= cls +sword+) (word-code-p c nil) (space-code-p c nil))
-                     (setf bits (logior bits (ash 1 c))))))))
+                     (ascii-set-add bits c))))))
             (t nil))))
     (when raw-bits
       (let ((folded (%fold-ascii-bits raw-bits case-fold)))
-        (when (and (plusp folded) (not (logbitp delim folded)))
+        (when (and (not (ascii-set-empty-p folded))
+                   (not (ascii-set-member-p folded delim)))
           folded)))))
 
 (defun %eol-parts (items)
@@ -1016,8 +987,6 @@ the least number of characters in the run.  Else return nil."
   "Return an EOL-SUFFIX for REGEXP if it is $, a string and $, or a run of a
 set before them, as in [cs]*lit$, [cs]+$ or [cs][cs]*lit$, and has no groups.
 Else return nil."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) line-delim))
   (let ((items (ast-flat-items (re-ast regexp)))
@@ -1027,12 +996,16 @@ Else return nil."
                (zerop (re-group-count regexp))
                (not (re-multiline regexp)))
       (multiple-value-bind (found prefix codes) (%eol-parts items)
-        (let ((lit (if codes
-                       (make-literal codes case-fold utf8)
-                       (make-array 0 :element-type '(unsigned-byte 8)))))
+        (let ((lit (the ub8-vector
+                        (if codes
+                            (make-literal codes case-fold utf8)
+                            (make-array 0 :element-type '(unsigned-byte 8))))))
           (cond ((or (not found)
                      (find line-delim lit)
-                     (and case-fold (some (lambda (b) (>= b 128)) lit)))
+                     (and case-fold
+                          (some (lambda (b)
+                                  (>= (the (unsigned-byte 8) b) 128))
+                                lit)))
                  nil)
                 ((null prefix)
                  (make-eol-suffix :lit lit :case-fold case-fold
@@ -1044,8 +1017,8 @@ Else return nil."
                      (make-eol-suffix :lit lit
                                       :case-fold case-fold
                                       :has-prefix t
-                                      :cs-lo (ldb (byte 64 0) bits)
-                                      :cs-hi (ldb (byte 64 64) bits)
+                                      :cs-lo (ascii-set-lo bits)
+                                      :cs-hi (ascii-set-hi bits)
                                       :min-prefix min-prefix
                                       :delim line-delim))))))))))
 

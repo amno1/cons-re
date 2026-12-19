@@ -93,16 +93,15 @@
 ;;; Nibble LUT helpers (shared with regex-prefilter.cl and regex-simd.cl)
 
 (defun build-nibble-luts (set)
-  "Return two 16-byte tables (LOW HIGH) testing membership of ASCII bytes in SET."
-  (declare (type (unsigned-byte 128) set))
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  "Return two 16-byte tables, LOW and HIGH, that tell if an ASCII byte is in
+the ASCII-SET SET."
+  (declare (type ascii-set set))
   (let ((low (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
         (high (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
     (dotimes (nibble 8)
       (setf (aref high nibble) (ash 1 nibble)))
     (dotimes (code 128)
-      (when (logbitp code set)
+      (when (ascii-set-member-p set code)
         (setf (aref low (logand code 15))
               (logior (aref low (logand code 15)) (ash 1 (ash code -4))))))
     (values low high)))
@@ -118,11 +117,9 @@
 ;;; Charsets
 
 (defun cs-bits (charset)
-  "The ASCII members of CHARSET as one 128-bit integer."
+  "Return a new ASCII-SET of the ASCII members of CHARSET."
   (declare (type re-charset charset))
-  ;; A 128-bit integer is a bignum: the arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (logior (cs-lo charset) (ash (cs-hi charset) 64)))
+  (make-ascii-set (cs-lo charset) (cs-hi charset)))
 
 (declaim (inline charset-ascii-bit-p))
 (defun charset-ascii-bit-p (charset code)
@@ -227,31 +224,28 @@
 
 (defun prepare-charset-skip (charset case-fold utf8)
   "Precompute SIMD skip metadata on CHARSET when its stop condition is ASCII-only."
-  ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type re-charset charset))
   (when (and (zerop (length (cs-ranges charset)))
              (or (not utf8) (zerop (cs-class-mask charset))))
     (let ((set (cs-bits charset)))
       (when case-fold
         (dotimes (code 128)
-          (when (logbitp code set)
+          (when (ascii-set-member-p set code)
             (dolist (twin (unfold-ascii-codes (fold-code code t utf8)))
-              (setf set (logior set (ash 1 twin)))))))
+              (ascii-set-add set twin)))))
       (if (cs-negated charset)
           ;; Negated ASCII-only set: stop on any byte in SET (non-ASCII bytes >= 128 never stop).
-          (let ((cnt (logcount set)))
+          (let ((cnt (ascii-set-count set)))
             (cond
               ((= cnt 1)
-               (let ((b (1- (integer-length set))))
-                 (setf (cs-skip-kind charset) :byte
-                       (cs-skip-byte charset) b)))
+               (setf (cs-skip-kind charset) :byte
+                     (cs-skip-byte charset) (ascii-set-last set)))
               ((> cnt 1)
                (multiple-value-bind (low high) (build-nibble-luts set)
                  (setf (cs-skip-kind charset) :lut
                        (cs-skip-lut-wide charset) (widen-nibble-luts low high))))))
           ;; Positive ASCII-only set: stop on any ASCII byte NOT in SET, or any byte >= 128.
-          (let ((inv (logxor set (1- (ash 1 128)))))
+          (let ((inv (ascii-set-complement set)))
             (multiple-value-bind (low high) (build-nibble-luts inv)
               (setf (cs-skip-kind charset) :lut-or-nonascii
                     (cs-skip-lut-wide charset) (widen-nibble-luts low high)))))))
