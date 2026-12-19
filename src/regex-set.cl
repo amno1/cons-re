@@ -46,10 +46,10 @@
   "Bytes read in one lane first, where a match may well be.")
 
 (defconstant +set-first-window+ 4096
-  "Bytes four lanes first share.")
+  "Bytes six lanes first share.")
 
 (defconstant +set-last-window+ (ash 1 16)
-  "The most bytes four lanes share, as a window with a match is read for.")
+  "The most bytes six lanes share, as a window with a match is read for.")
 
 (deftype set-index ()
   "A state, an offset in the table, or a position in a string."
@@ -79,7 +79,7 @@
   (fat nil :type (or null fat-teddy))
   ;; the bytes the strings begin with, if they are few enough to look for
   (first nil :type (or null re-prefilter))
-  ;; enough states have rows for four lanes to be worth it
+  ;; enough states have rows for six lanes to be worth it
   (shallow nil :type boolean)
   ;; the length of the longest string
   (longest 1 :type set-index)
@@ -445,8 +445,8 @@ number 0 is for the others, and no string holds a newline."
         (setf bits (logior bits (ash 1 byte)))
         (when (and case-fold (<= 97 byte 122))
           (setf bits (logior bits (ash 1 (- byte 32))))))
-      ;; no prefilter looks for more than four bytes, in one case or two
-      (when (> (logcount bits) (if case-fold 8 4))
+      ;; no prefilter looks for more than four bytes, counting both cases
+      (when (> (logcount bits) 4)
         (return-from %first-bytes nil)))
     (let ((found (set-prefilter bits nil case-fold)))
       (and (member (pf-kind found) '(:byte :bytes2 :bytes4))
