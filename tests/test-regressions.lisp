@@ -125,6 +125,18 @@ number of lines."
 (check "backward dfa too small"
        (make-line-dfa (compile-regexp "ab+c" :dialect :ere) 20 t) nil)
 
+;; with case folded, a letter that only has a lower case of its own folds
+;; as GNU does: the long s to s, the dotless i to i, the final sigma to sigma;
+;; the Kelvin sign is not k, as in GNU
+(dolist (case '(("s" "xſ" 1) ("ſ" "S" 0) ("i" "ı" 0)
+                ("σ" "ς" 0) ("Σ" "ς" 0)
+                ("[s]t" "ſt" 0) ("k" "K" nil) ("[k]" "K" nil)
+                ("[^k]" "K" 0)))
+  (destructuring-bind (pattern text start) case
+    (check (format nil "fold ~a in ~a" pattern text)
+           (first (forward pattern text :dialect :ere :case-fold t))
+           start)))
+
 ;; the counter loops of the JIT and of the VM agree, with and without a loop
 ;; that takes nothing
 (dolist (case (quote (("(a|b){1,5000}c" 300 99)
