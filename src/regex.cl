@@ -378,12 +378,14 @@ before it is stored, so threads asking at once only repeat the work.")
 
 (defstruct (cached-regexp (:conc-name rc-)
                           (:constructor make-cached-regexp
-                              (pattern dialect case-fold posix utf8 line-delim multiline regexp))
+                              (pattern dialect case-fold posix longest utf8 line-delim
+                               multiline regexp))
                           (:copier nil))
   pattern
   (dialect :bre :type (member :bre :ere))
   (case-fold nil :type boolean)
   (posix nil :type boolean)
+  (longest nil :type boolean)
   (utf8 t :type boolean)
   (line-delim 10 :type fixnum)
   (multiline nil :type boolean)
@@ -392,7 +394,7 @@ before it is stored, so threads asking at once only repeat the work.")
 (defvar *regexp-cache* (make-array +regexp-cache-size+ :initial-element nil)
   "Recently compiled regexps, most recent first.")
 
-(defvar *regexp-cache-lock* (sb-thread:make-mutex :name "sed-regexp-cache"))
+(defvar *regexp-cache-lock* (sb-thread:make-mutex :name "cons-re-cache"))
 
 (declaim (inline cache-push-front cached-regexp-matches-p))
 (defun cache-push-front (cache entry index)
@@ -402,51 +404,66 @@ before it is stored, so threads asking at once only repeat the work.")
         do (setf (svref cache k) (svref cache (1- k))))
   (setf (svref cache 0) entry))
 
-(defun cached-regexp-matches-p (entry pattern dialect case-fold posix utf8 line-delim multiline)
+(defun same-pattern-p (a b)
+  "True if the patterns A and B are both strings or both octets, and equal."
+  (cond ((and (stringp a) (stringp b)) (string= a b))
+        ((and (typep a 'ub8-vector) (typep b 'ub8-vector))
+         (equalp a b))))
+
+(defun cached-regexp-matches-p (entry pattern dialect case-fold posix longest utf8
+                                line-delim multiline)
   ;; PATTERN may be a string of any kind, which the compiler cannot see.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (and (eq (rc-dialect entry) dialect)
        (eq (rc-case-fold entry) case-fold)
        (eq (rc-posix entry) posix)
+       (eq (rc-longest entry) longest)
        (eq (rc-utf8 entry) utf8)
        (= (the fixnum (rc-line-delim entry)) (the fixnum line-delim))
        (eq (rc-multiline entry) multiline)
-       (string= (the string (rc-pattern entry)) (the string pattern))))
+       (same-pattern-p (rc-pattern entry) pattern)))
 
-(defun find-cached-regexp (cache pattern dialect case-fold posix utf8 line-delim multiline)
+(defun find-cached-regexp (cache pattern dialect case-fold posix longest utf8
+                           line-delim multiline)
   (declare (type simple-vector cache))
   ;; PATTERN may be a string of any kind, which the compiler cannot see.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (loop for i of-type fixnum below +regexp-cache-size+
         for entry = (svref cache i)
         while entry
-        when (cached-regexp-matches-p entry pattern dialect case-fold posix utf8 line-delim multiline)
+        when (cached-regexp-matches-p entry pattern dialect case-fold posix longest utf8
+                                    line-delim multiline)
           do (cache-push-front cache entry i)
              (return entry)))
 
-(defun add-cached-regexp (cache pattern dialect case-fold posix utf8 line-delim multiline)
+(defun add-cached-regexp (cache pattern dialect case-fold posix longest utf8
+                          line-delim multiline)
   ;; PATTERN may be a string of any kind, which the compiler cannot see.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((entry (make-cached-regexp
-                (copy-seq pattern) dialect case-fold posix utf8 line-delim multiline
+                (copy-seq pattern) dialect case-fold posix longest utf8 line-delim
+                multiline
                 (compile-regexp pattern :dialect dialect :case-fold case-fold
-                                        :posix posix :utf8 utf8
+                                        :posix posix :longest longest :utf8 utf8
                                         :line-delim line-delim
                                         :multiline multiline))))
     (cache-push-front cache entry (1- +regexp-cache-size+))
     entry))
 
 (defun cached-compile-regexp (pattern &key (dialect :bre) case-fold posix
-                                           (utf8 t) (line-delim 10) multiline)
+                                           (utf8 t) (line-delim 10) multiline longest)
   "Return a compiled regexp for PATTERN, reusing a cached compilation when possible."
   (let ((case-fold (and case-fold t))
         (posix (and posix t))
+        (longest (and longest t))
         (utf8 (and utf8 t))
         (multiline (and multiline t))
         (cache *regexp-cache*))
     (sb-thread:with-mutex (*regexp-cache-lock*)
       (rc-regexp
-       (or (find-cached-regexp cache pattern dialect case-fold posix utf8 line-delim multiline)
-           (add-cached-regexp cache pattern dialect case-fold posix utf8 line-delim multiline))))))
+       (or (find-cached-regexp cache pattern dialect case-fold posix longest utf8
+                              line-delim multiline)
+           (add-cached-regexp cache pattern dialect case-fold posix longest utf8
+                              line-delim multiline))))))
 
 ;;; regex.cl ends here
