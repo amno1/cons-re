@@ -163,5 +163,66 @@ number of lines."
       (check (format nil "counter loop ~a on ~d" pattern n)
              (first answers) (second answers)))))
 
+;; The search for one of several strings finds the first place that the
+;; strings are at, with the table of the first byte only, and with the tables
+;; of the first two.  A table of the first byte is all there is for a string
+;; of one byte, and for the strings of a set that has no second table.
+(defun first-place (literals text start stop case-fold)
+  "The first place in [START, STOP) where one of LITERALS is, or -1."
+  (loop for i from start below stop
+        when (some (lambda (literal)
+                     (and (<= (+ i (length literal)) stop)
+                          (loop for k below (length literal)
+                                for c = (aref text (+ i k))
+                                always (= (if (and case-fold (<= 65 c 90))
+                                              (+ c 32)
+                                              c)
+                                          (aref literal k)))))
+                   literals)
+          do (return i)
+        finally (return -1)))
+
+(defun random-literal (alphabet low high)
+  (let ((literal (make-array (+ low (random (1+ (- high low))))
+                             :element-type '(unsigned-byte 8))))
+    (dotimes (i (length literal) literal)
+      (setf (aref literal i)
+            (char-code (char alphabet (random (length alphabet))))))))
+
+(let ((*random-state* (sb-ext:seed-random-state 77))
+      (alphabet "abcAB"))
+  (dolist (shape '((1 1 nil) (1 3 nil) (2 4 nil) (2 4 t)))
+    (destructuring-bind (low high second-table) shape
+      (dolist (case-fold '(nil t))
+        (dotimes (round 60)
+          (let* ((literals (coerce (loop repeat (+ 2 (random 4))
+                                         collect (random-literal
+                                                  (if case-fold "abc" alphabet)
+                                                  low high))
+                                   'simple-vector))
+                 (min-len (reduce #'min literals :key #'length))
+                 (wide0 (cons-re::teddy-fill-pos-tables literals 0 case-fold))
+                 (wide1 (when (and second-table (>= min-len 2))
+                          (cons-re::teddy-fill-pos-tables literals 1
+                                                          case-fold))))
+            (dotimes (try 30)
+              (let* ((length (random 200))
+                     (text (make-array (+ length 64)
+                                       :element-type '(unsigned-byte 8)
+                                       :initial-element 0))
+                     (start (random (1+ length)))
+                     (stop (+ start (random (1+ (- length start))))))
+                (dotimes (i length)
+                  (setf (aref text i)
+                        (char-code (char alphabet (random (length alphabet))))))
+                (sb-sys:with-pinned-objects (text)
+                  (check (format nil "teddy ~s ~s ~a ~a on ~s" shape
+                                 (map 'list #'length literals) case-fold
+                                 (list start stop) (subseq text 0 length))
+                         (cons-re::simd-find-teddy-sap-forward
+                          (sb-sys:vector-sap text) start stop literals wide0
+                          wide1 min-len case-fold)
+                         (first-place literals text start stop case-fold)))))))))))
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))
