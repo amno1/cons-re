@@ -24,8 +24,7 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (defconstant +fat-teddy-max+ 128
-  "The most strings that Fat Teddy, which has sixteen buckets, takes.  With
-more, another scanner is used.")
+  "Number of strings Fat Teddy takes.")
 
 (defconstant +fat-teddy-long+ 100
   "The fewest strings of three bytes or more that the automaton reads faster
