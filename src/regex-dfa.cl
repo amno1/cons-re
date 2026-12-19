@@ -90,13 +90,16 @@ where the row begins, plus two."
 (defun %byte-classes (nfa classes)
   "Number the columns of the bytes in CLASSES.  Return how many there are."
   (declare (type (simple-array (unsigned-byte 8) (256)) classes))
-  (let ((firsts '()))
-    (dotimes (byte 256 (length firsts))
+  (let ((firsts '())
+        (count 0))
+    (declare (type fixnum count))
+    (dotimes (byte 256 count)
       (let ((same (find-if (lambda (first) (%same-column-p nfa byte first))
                            firsts)))
         (cond (same (setf (aref classes byte) (aref classes same)))
-              (t (setf (aref classes byte) (length firsts))
-                 (setf firsts (append firsts (list byte)))))))))
+              (t (setf (aref classes byte) count)
+                 (push byte firsts)
+                 (incf count)))))))
 
 (defun make-line-dfa (regexp &optional (size +dfa-table-size+) backward)
   "A DFA for REGEXP, or nil if it would be too large or REGEXP has a line
@@ -313,6 +316,8 @@ DFA has made, unless there are so many that they are unlikely to come again."
                 :exact (dfa-exact dfa)
                 :classes (dfa-classes dfa)
                 :width (dfa-width dfa)
+                :numbers (make-hash-table :test 'equal
+                                          :size (max 32 (min count +dfa-fork-rows+)))
                 :limit (dfa-limit dfa))))
     (cond ((> count +dfa-fork-rows+)
            (setf (dfa-table copy)
