@@ -523,6 +523,8 @@ one; otherwise nil."
 (defun make-regexp-string-set (regexp)
   "A string set for REGEXP if it is a choice among many strings, or nil."
   (declare (type compiled-regexp regexp))
+  (unless (= (re-line-delim regexp) 10)
+    (return-from make-regexp-string-set nil))
   (let ((branches (unwrap-top-alt (re-ast regexp)))
         (case-fold (re-case-fold regexp)))
     (when (nthcdr +re-teddy-max-literals+ branches)

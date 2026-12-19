@@ -99,11 +99,14 @@ where the row begins, plus two."
                  (setf firsts (append firsts (list byte)))))))))
 
 (defun make-line-dfa (regexp &optional (size +dfa-table-size+) backward)
-  "A DFA for REGEXP, or nil if it would be too large.  SIZE is how many entries
+  "A DFA for REGEXP, or nil if it would be too large or REGEXP has a line
+delimiter other than newline.  SIZE is how many entries
 its transition table may grow to.  It is for one thread.  If BACKWARD, it
 reads from where a match ends towards where it begins."
   (declare (type compiled-regexp regexp)
            (type fixnum size))
+  (when (/= (re-line-delim regexp) 10)
+    (return-from make-line-dfa nil))
   (multiple-value-bind (nfa start)
       (build-nfa (re-ast regexp) (re-case-fold regexp) (re-utf8 regexp)
                  backward)
@@ -119,8 +122,10 @@ reads from where a match ends towards where it begins."
                                       :element-type '(unsigned-byte 32)
                                       :initial-element +dfa-unknown+)
                    :limit size)))
-        (%clear-states dfa)
-        dfa))))
+        ;; the rows a DFA begins with must fit, or its first step overruns
+        (when (>= size (+ 2 (* (if backward 5 1) (dfa-width dfa))))
+          (%clear-states dfa)
+          dfa)))))
 
 ;;; States
 

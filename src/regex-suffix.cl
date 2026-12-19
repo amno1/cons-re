@@ -76,6 +76,8 @@
   "A check for REGEXP, or nil if its matches end with no one string.  It is for
 one thread."
   (declare (type compiled-regexp regexp))
+  (unless (= (re-line-delim regexp) 10)
+    (return-from make-suffix-check nil))
   (let* ((case-fold (re-case-fold regexp))
          (codes (%suffix-codes (re-ast regexp)))
          (literal (and codes

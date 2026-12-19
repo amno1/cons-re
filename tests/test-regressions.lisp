@@ -107,5 +107,12 @@ number of lines."
            (cached-compile-regexp (octets "abc") :dialect :ere))
        nil)
 
+;; a DFA is for lines that end with newlines, and must have room for its rows
+(check "dfa for newline" (and (make-line-dfa (compile-regexp "ab+c" :dialect :ere)) t) t)
+(check "dfa for NUL" (make-line-dfa (compile-regexp "ab+c" :dialect :ere :line-delim 0)) nil)
+(check "dfa too small" (make-line-dfa (compile-regexp "ab+c" :dialect :ere) 4) nil)
+(check "backward dfa too small"
+       (make-line-dfa (compile-regexp "ab+c" :dialect :ere) 20 t) nil)
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))
