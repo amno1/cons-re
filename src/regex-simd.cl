@@ -1540,16 +1540,78 @@ The string is looked for, and the run is followed back from it."
     (:classes (charset-in-classes-p class-mask code))
     (:not-classes (not (charset-in-classes-p class-mask code)))))
 
+;; The forms of the scanners are made by the functions below, when the
+;; scanners are compiled.  INVERT-P is true for a scanner that looks for the
+;; first character that is not in the set, and NAME is the scanner.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %utf8-scan-until (name invert-p stop)
+    "The code that goes through the characters from I up to STOP, one at a
+time, and returns the place of the first one that is in the set."
+    `(loop while (< i ,stop)
+           do (multiple-value-bind (hit next) (in-set-p i)
+                (when ,(if invert-p '(not hit) 'hit)
+                  (return-from ,name i))
+                (setf i next))))
+
+  (defun %utf8-vector-hit (name invert-p width wbits)
+    "The code that returns the first place of a vector of ASCII bytes that
+is in the set, if there is one, and else goes on to the next vector.  The mask
+of the vector has WBITS bits."
+    (declare (type (integer 1 64) width wbits))
+    `(let ((m ,(if invert-p
+                   `(logxor (%lut-mask v low high nibble)
+                            (ldb (byte ,wbits 0) -1))
+                   `(%lut-mask v low high nibble))))
+       (declare (type (unsigned-byte ,wbits) m))
+       (when (plusp m)
+         (return-from ,name (+ i (the (mod 64) (ftzcnt m)))))
+       (incf i ,width)))
+
+  (defun %utf8-vector-loop (name invert-p width wbits)
+    "The code that goes through the vectors of WIDTH bytes from I on.  A
+vector with a byte that is not ASCII is done one character at a time."
+    (declare (type (integer 1 64) width wbits))
+    `(when (>= (- end start) ,width)
+       (sb-sys:with-pinned-objects (wide)
+         (let* ((tables (sb-sys:vector-sap wide))
+                (low (%load-8 tables 0))
+                (high (%load-8 tables 64))
+                (nibble (%broadcast-8 15)))
+           (loop while (<= (+ i ,width) end)
+                 do (let ((v (%load-8 sap i)))
+                      (if (zerop (%nonascii-mask-8 v))
+                          ,(%utf8-vector-hit name invert-p width wbits)
+                          (let ((block-end (+ i ,width)))
+                            (declare (type fixnum block-end))
+                            ,(%utf8-scan-until name invert-p 'block-end)))))))))
+
+  (defun %utf8-in-set-function ()
+    "The function of the scanner that tells if the character at POS is in the
+set, and where the next one is."
+    '(in-set-p (pos)
+      (declare (type fixnum pos))
+      (let ((b (sb-sys:sap-ref-8 sap pos)))
+        (declare (type (unsigned-byte 8) b))
+        (if (< b 128)
+            (values (if (< b 64)
+                        (logbitp b ascii-lo)
+                        (logbitp (- b 64) ascii-hi))
+                    (1+ pos))
+            (multiple-value-bind (code next)
+                (utf8-decode-sap sap pos end)
+              (declare (type fixnum code next))
+              (values (and (/= next (1+ pos))
+                           (%utf8-run-code-p mode class-mask code))
+                      next)))))))
+
 (defmacro %define-utf8-run-scanner (name invert-p not-found-expr)
   "Define NAME of SAP, START, END and a CHARSET-RUN with a UTF-8 syntax: the
 first character from START that is in the set, or with INVERT-P the first
 that is not.  NOT-FOUND-EXPR is what it returns if there is none.  A byte
 that does not belong to a UTF-8 character is in no set."
-  ;; WMASK is a 64-bit integer that is boxed to be put into the form.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let* ((width (regex-simd-width 1))
-         (wbits (if (= width 64) 64 32))
-         (wmask (ldb (byte wbits 0) -1)))
+         (wbits (if (= width 64) 64 32)))
     `(progn
        (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
                                   charset-run)
@@ -1570,55 +1632,12 @@ that does not belong to a UTF-8 character is in no set."
                     (type fixnum class-mask i)
                     (type (unsigned-byte 64) ascii-lo ascii-hi)
                     (ignorable wide))
-           (flet ((in-set-p (pos)
-                    ;; Whether the character at POS is in the set, and where
-                    ;; the next one is.
-                    (declare (type fixnum pos))
-                    (let ((b (sb-sys:sap-ref-8 sap pos)))
-                      (declare (type (unsigned-byte 8) b))
-                      (if (< b 128)
-                          (values (if (< b 64)
-                                      (logbitp b ascii-lo)
-                                      (logbitp (- b 64) ascii-hi))
-                                  (1+ pos))
-                          (multiple-value-bind (code next)
-                              (utf8-decode-sap sap pos end)
-                            (declare (type fixnum code next))
-                            (values (and (/= next (1+ pos))
-                                         (%utf8-run-code-p mode class-mask
-                                                           code))
-                                    next))))))
+           (flet (,(%utf8-in-set-function))
              (declare (inline in-set-p))
-             (macrolet ((scalar-until (stop)
-                          `(loop while (< i ,stop)
-                                 do (multiple-value-bind (hit next) (in-set-p i)
-                                      (when ,',(if invert-p '(not hit) 'hit)
-                                        (return-from ,',name i))
-                                      (setf i next)))))
-               ,@(when (plusp width)
-                   `((when (>= (- end start) ,width)
-                       (sb-sys:with-pinned-objects (wide)
-                         (let* ((tables (sb-sys:vector-sap wide))
-                                (low (%load-8 tables 0))
-                                (high (%load-8 tables 64))
-                                (nibble (%broadcast-8 15)))
-                           (loop while (<= (+ i ,width) end)
-                                 do (let ((v (%load-8 sap i)))
-                                      (if (zerop (%nonascii-mask-8 v))
-                                          (let ((m ,(if invert-p
-                                                        `(logxor (%lut-mask v low high nibble)
-                                                                 ,wmask)
-                                                        `(%lut-mask v low high nibble))))
-                                            (declare (type (unsigned-byte ,wbits) m))
-                                            (when (plusp m)
-                                              (return-from ,name
-                                                (+ i (the (mod 64) (ftzcnt m)))))
-                                            (incf i ,width))
-                                          (let ((block-end (+ i ,width)))
-                                            (declare (type fixnum block-end))
-                                            (scalar-until block-end))))))))))
-               (scalar-until end)
-               ,not-found-expr)))))))
+             ,@(when (plusp width)
+                 (list (%utf8-vector-loop name invert-p width wbits)))
+             ,(%utf8-scan-until name invert-p 'end)
+             ,not-found-expr))))))
 
 (%define-utf8-run-scanner simd-find-utf8-run-start-sap nil -1)
 (%define-utf8-run-scanner simd-find-utf8-run-end-sap t end)
