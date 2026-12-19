@@ -135,9 +135,9 @@
 (defun charset-in-ranges-p (charset code)
   (declare (type re-charset charset)
            (type fixnum code))
-  (let ((ranges (cs-ranges charset)))
-    (loop for i from 0 below (length ranges) by 2
-          thereis (<= (aref ranges i) code (aref ranges (1+ i))))))
+  (loop with ranges = (cs-ranges charset)
+        for i from 0 below (length ranges) by 2
+        thereis (<= (aref ranges i) code (aref ranges (1+ i)))))
 
 (declaim (inline charset-in-classes-p))
 (defun charset-in-classes-p (mask code &optional (utf8-p t))
