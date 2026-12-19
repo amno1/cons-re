@@ -1726,93 +1726,121 @@ mask of the vector before."
      run))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %cr-count-bindings (kind)
+    "The vectors that the counter of KIND needs, as bindings of a LET*."
+    (let ((ranges (member kind '(:range :range2 :neg-range)))
+          (lut (member kind '(:pos-lut :neg-lut))))
+      `((delim-v (%broadcast-8 delim))
+        ,@(when ranges
+            `((lo0-v (%broadcast-8 lo0))
+              (span0-v (%broadcast-8 span0))
+              (zero-v (%broadcast-8 0))))
+        ,@(when (eq kind :range2)
+            `((lo1-v (%broadcast-8 lo1))
+              (span1-v (%broadcast-8 span1))))
+        ,@(when (eq kind :neg-bytes2)
+            `((t0 (%broadcast-8 b0))
+              (t1 (%broadcast-8 b1))))
+        ,@(when lut
+            `((tables (sb-sys:vector-sap wide))
+              (low (%load-8 tables 0))
+              (high (%load-8 tables 64))
+              (nibble (%broadcast-8 15)))))))
+
+  (defun %cr-count-vector-step (kind width runs)
+    "The code that counts the vector of WIDTH bytes at I, and goes on.  A line
+that has a byte of the set is carried to its DELIM by adding the places that
+are not DELIM to the hits.  With RUNS the hits are the ends of the runs."
+    (declare (type (integer 1 64) width))
+    (let ((wmask (if (= width 64) #xffffffffffffffff #xffffffff)))
+      `(progn
+         (let* ((v (%load-8 sap i))
+                (nl (the (unsigned-byte ,width) (%mask-8= v delim-v)))
+                (raw (the (unsigned-byte ,width)
+                          (%cr-match-mask
+                           ,kind v lo0-v span0-v lo1-v span1-v
+                           t0 t1 delim-v low high nibble zero-v)))
+                (hit ,(if runs
+                          `(%run-mask raw raw-before min-run ,width)
+                          'raw))
+                ;; A carry runs from each hit up the bytes that
+                ;; are not newlines, and ends in the newline.
+                (quiet (logxor nl ,wmask))
+                (first (logand ,wmask (+ quiet hit)))
+                (sum (logand ,wmask (+ first carry))))
+           (declare (type (unsigned-byte ,width) nl raw hit quiet first sum))
+           (incf all (fpopcount nl))
+           (incf matched (fpopcount (logand nl sum)))
+           (setf carry (if (or (< first quiet) (< sum first))
+                           1
+                           0))
+           ,@(when runs '((setf raw-before raw))))
+         (incf i ,width))))
+
+  (defun %cr-count-vectors (kind width runs)
+    "The code that counts the lines in whole vectors from I on."
+    (declare (type (integer 1 64) width))
+    `(,@(if (member kind '(:pos-lut :neg-lut))
+            '(sb-sys:with-pinned-objects (wide))
+            '(progn))
+      (let* ,(%cr-count-bindings kind)
+        ,@(when (member kind '(:range :range2 :neg-range))
+            '((declare (ignorable zero-v))))
+        (loop while (<= (+ i ,width) end)
+              do ,@(rest (%cr-count-vector-step kind width runs))))))
+
+  (defun %cr-count-open-run (width)
+    "The code that sets RUN to the length of the run at the end of the last
+vector, which goes on into the bytes that are left."
+    (declare (type (integer 1 64) width))
+    `(let ((open (logxor raw-before (ldb (byte ,width 0) -1))))
+       (setf run (if (zerop open)
+                     ,width
+                     (- ,width (integer-length open))))))
+
+  (defun %cr-count-scalar (kind runs)
+    "The code that counts the lines in the bytes that are left, one at a
+time."
+    `(loop while (< i end)
+           do (let ((b (sb-sys:sap-ref-8 sap i)))
+                (cond ((= b delim)
+                       (incf all)
+                       (incf matched carry)
+                       (setf carry 0 ,@(when runs '(run 0))))
+                      ((%cr-scalar-match-p
+                        ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
+                        (the (simple-array (unsigned-byte 8) (128)) wide))
+                       ,@(if runs
+                             '((incf run)
+                               (when (>= run min-run)
+                                 (setf carry 1)))
+                             '((setf carry 1))))
+                      ,@(when runs '((t (setf run 0))))))
+              (incf i)))
+
   (defun %gen-cr-count-form (kind width &optional runs)
     "The body of a counter of the lines that have a byte of a CHARSET-RUN of
 KIND."
     (declare (type (integer 0 64) width))
-    (let ((lut (member kind '(:pos-lut :neg-lut)))
-          (wmask (if (= width 64) #xffffffffffffffff #xffffffff)))
-      `(let ((i start)
-             (matched 0)
-             (all 0)
-             ;; the line so far has had a byte of the run
-             (carry 0)
-             ,@(when runs '((raw-before 0) (run 0))))
-         (declare (type fixnum i matched all)
-                  (type bit carry)
-                  ,@(when runs '((type (unsigned-byte 64) raw-before)
-                                 (type fixnum run))))
-         ,@(when (plusp width)
-             `((,@(if lut '(sb-sys:with-pinned-objects (wide)) '(progn))
-                (let* ((delim-v (%broadcast-8 delim))
-                       ,@(when (member kind '(:range :range2 :neg-range))
-                           `((lo0-v (%broadcast-8 lo0))
-                             (span0-v (%broadcast-8 span0))
-                             (zero-v (%broadcast-8 0))))
-                       ,@(when (eq kind :range2)
-                           `((lo1-v (%broadcast-8 lo1))
-                             (span1-v (%broadcast-8 span1))))
-                       ,@(when (eq kind :neg-bytes2)
-                           `((t0 (%broadcast-8 b0))
-                             (t1 (%broadcast-8 b1))))
-                       ,@(when lut
-                           `((tables (sb-sys:vector-sap wide))
-                             (low (%load-8 tables 0))
-                             (high (%load-8 tables 64))
-                             (nibble (%broadcast-8 15)))))
-                  ,@(when (member kind '(:range :range2 :neg-range))
-                      '((declare (ignorable zero-v))))
-                  (loop while (<= (+ i ,width) end)
-                        do (let* ((v (%load-8 sap i))
-                                  (nl (the (unsigned-byte ,width)
-                                           (%mask-8= v delim-v)))
-                                  (raw (the (unsigned-byte ,width)
-                                            (%cr-match-mask
-                                             ,kind v lo0-v span0-v lo1-v span1-v
-                                             t0 t1 delim-v low high nibble zero-v)))
-                                  (hit ,(if runs
-                                            `(%run-mask raw raw-before min-run
-                                                        ,width)
-                                            'raw))
-                                  ;; A carry runs from each hit up the bytes that
-                                  ;; are not newlines, and ends in the newline.
-                                  (quiet (logxor nl ,wmask))
-                                  (first (logand ,wmask (+ quiet hit)))
-                                  (sum (logand ,wmask (+ first carry))))
-                             (declare (type (unsigned-byte ,width)
-                                            nl raw hit quiet first sum))
-                             (incf all (fpopcount nl))
-                             (incf matched (fpopcount (logand nl sum)))
-                             (setf carry (if (or (< first quiet) (< sum first))
-                                             1
-                                             0))
-                             ,@(when runs '((setf raw-before raw))))
-                           (incf i ,width))))))
-         ;; the run that ends at the last vector goes on
-         ,@(when (and runs (plusp width))
-             `((let ((open (logxor raw-before ,wmask)))
-                 (setf run (if (zerop open)
-                               ,width
-                               (- ,width (integer-length open)))))))
-         (loop while (< i end)
-               do (let ((b (sb-sys:sap-ref-8 sap i)))
-                    (cond ((= b delim)
-                           (incf all)
-                           (incf matched carry)
-                           (setf carry 0 ,@(when runs '(run 0))))
-                          ((%cr-scalar-match-p ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
-                                               (the (simple-array (unsigned-byte 8) (128))
-                                                    wide))
-                           ,@(if runs
-                                 '((incf run)
-                                   (when (>= run min-run)
-                                     (setf carry 1)))
-                                 '((setf carry 1))))
-                          ,@(when runs '((t (setf run 0))))))
-                  (incf i))
-         (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
-             (values matched all)
-             (values (+ matched carry) (1+ all)))))))
+    `(let ((i start)
+           (matched 0)
+           (all 0)
+           ;; the line so far has had a byte of the run
+           (carry 0)
+           ,@(when runs '((raw-before 0) (run 0))))
+       (declare (type fixnum i matched all)
+                (type bit carry)
+                ,@(when runs '((type (unsigned-byte 64) raw-before)
+                               (type fixnum run))))
+       ,@(when (plusp width)
+           (list (%cr-count-vectors kind width runs)))
+       ;; the run that ends at the last vector goes on
+       ,@(when (and runs (plusp width))
+           (list (%cr-count-open-run width)))
+       ,(%cr-count-scalar kind runs)
+       (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
+           (values matched all)
+           (values (+ matched carry) (1+ all))))))
 
 (defmacro %define-charset-counter (name runs documentation)
   "Define NAME, a counter of the lines of CHARSET-RUN CR that RUNS says: with a
