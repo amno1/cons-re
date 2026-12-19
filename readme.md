@@ -76,8 +76,7 @@ registers`:
   returns where the match ends, or -1 if there is none there.  For example,
   `ab` matches in `xab` at 1 but not at 0.
 - `search-sap` and `match-in-sap` take a system-area-pointer in place of the
-  octets, so a mapped file is searched where it is. The memory must stay put
-  while they run.
+  octets, (useful for mmaped files). The memory must stay put while they run.
 
 ### The keywords of `compile-regexp`
 
