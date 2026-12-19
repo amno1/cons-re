@@ -702,6 +702,89 @@ MIN-LEN is the length of the shortest literal."
 
 ;;; 8-way unrolled byte counting over SAP & branchless 1->1 byte transform
 
+;; The vector part of the count is written by the functions below, when the
+;; count is compiled.  Each lane of a vector is counted with its own sum, four
+;; sums in turn, so that the adds do not wait for each other.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %count-tally-loops (width)
+    "The code of two loops that call TALLY for the vectors of WIDTH bytes.  The
+first reads eight vectors at a time, and adds them to the sums A, B, C and D in
+turn.  The second reads one at a time."
+    (declare (type (integer 1 64) width))
+    `((loop while (<= (+ i ,(* 8 width)) end)
+            do ,@(loop for k below 8
+                       collect `(tally ,(nth (mod k 4) '(a b c d))
+                                       ,(* k width)))
+               (incf i ,(* 8 width)))
+      (loop while (<= (+ i ,width) end)
+            do (tally a 0)
+               (incf i ,width))))
+
+  (defun %count-tail (width mask-bits counter)
+    "The code that counts the last vector, which overlaps the one before, in
+COUNTER."
+    `(when (and (< i end) (>= (- end start) ,width))
+       (let* ((tail-i (- end ,width))
+              (skip (- i tail-i))
+              (mask (ash (the (unsigned-byte ,mask-bits)
+                              (%mask-8= (%load-8 sap tail-i) target))
+                         (- skip))))
+         (declare (type fixnum tail-i skip)
+                  (type (unsigned-byte 64) mask))
+         (incf ,counter (fpopcount mask))
+         (setf i end))))
+
+  (defun %count-u8-avx512 ()
+    "The code that counts with vectors of 64 bytes."
+    `(let ((target (%broadcast-8 byte))
+           (a 0) (b 0) (c 0) (d 0))
+       (declare (type (unsigned-byte 58) a b c d))
+       (macrolet ((tally (sum lane-offset)
+                    `(incf ,sum
+                           (fpopcount
+                            (the (unsigned-byte 64)
+                                 (%mask-8= (%load-8 sap (+ i ,lane-offset))
+                                           target))))))
+         ,@(%count-tally-loops 64))
+       ,(%count-tail 64 64 'a)
+       (incf n (+ a b c d))))
+
+  (defun %count-u8-avx2 ()
+    "The code that counts with vectors of 32 bytes."
+    #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+    `(let ((target (avx2:u8.32-broadcast byte))
+           (ones (avx2:u8.32-broadcast 1))
+           (zeros (avx2:u8.32-broadcast 0))
+           (a (avx2:u64.4 0)) (b (avx2:u64.4 0))
+           (c (avx2:u64.4 0)) (d (avx2:u64.4 0)))
+       (macrolet ((tally (acc lane-offset)
+                    `(setf ,acc
+                           (avx2:u64.4+
+                            ,acc
+                            (avx2:u8.32-sad
+                             (avx2:u8.32-and
+                              (avx2:u8.32=
+                               (avx2:u8.32-sap-ref sap (+ i ,lane-offset))
+                               target)
+                              ones)
+                             zeros)))))
+         ,@(%count-tally-loops 32))
+       (let ((sum (avx2:u64.4+ (avx2:u64.4+ a b) (avx2:u64.4+ c d))))
+         (multiple-value-bind (l0 l1 l2 l3) (avx2:u64.4-values sum)
+           (incf n (+ (the fixnum l0) (the fixnum l1)
+                      (the fixnum l2) (the fixnum l3)))))
+       ,(%count-tail 32 32 'n))
+    #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+    nil))
+
+(defmacro %count-u8-vectors ()
+  "Count the bytes of SAP that are BYTE, from I on, in whole vectors, if the
+build has vectors."
+  (case (regex-simd-width 1)
+    (64 (%count-u8-avx512))
+    (32 (%count-u8-avx2))))
+
 (defun simd-count-u8-sap (sap start end byte)
   "Count occurrences of BYTE in SAP[START..END) using 8-way unrolled SIMD."
   (declare (type sb-sys:system-area-pointer sap)
@@ -711,80 +794,7 @@ MIN-LEN is the length of the shortest literal."
   (let ((i start)
         (n 0))
     (declare (type fixnum i n))
-    #.(let ((width (regex-simd-width 1)))
-        (cond
-          ((= width 64)
-           `(let ((target (%broadcast-8 byte))
-                  (a 0) (b 0) (c 0) (d 0))
-              (declare (type (unsigned-byte 58) a b c d))
-              (macrolet ((tally (sum lane-offset)
-                           `(incf ,sum
-                                  (fpopcount
-                                   (the (unsigned-byte 64)
-                                        (%mask-8= (%load-8 sap (+ i ,lane-offset))
-                                                  target))))))
-                (loop while (<= (+ i 512) end)
-                      do (tally a 0) (tally b 64)
-                         (tally c 128) (tally d 192)
-                         (tally a 256) (tally b 320)
-                         (tally c 384) (tally d 448)
-                         (incf i 512))
-                (loop while (<= (+ i 64) end)
-                      do (tally a 0)
-                         (incf i 64)))
-              (when (and (< i end) (>= (- end start) 64))
-                (let* ((tail-i (- end 64))
-                       (skip (- i tail-i))
-                       (mask (ash (the (unsigned-byte 64)
-                                       (%mask-8= (%load-8 sap tail-i) target))
-                                  (- skip))))
-                  (declare (type fixnum tail-i skip)
-                           (type (unsigned-byte 64) mask))
-                  (incf a (fpopcount mask))
-                  (setf i end)))
-              (incf n (+ a b c d))))
-          ((= width 32)
-           #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-           `(let ((target (avx2:u8.32-broadcast byte))
-                  (ones (avx2:u8.32-broadcast 1))
-                  (zeros (avx2:u8.32-broadcast 0))
-                  (a (avx2:u64.4 0)) (b (avx2:u64.4 0))
-                  (c (avx2:u64.4 0)) (d (avx2:u64.4 0)))
-              (macrolet ((tally (acc lane-offset)
-                           `(setf ,acc
-                                  (avx2:u64.4+
-                                   ,acc
-                                   (avx2:u8.32-sad
-                                    (avx2:u8.32-and
-                                     (avx2:u8.32= (avx2:u8.32-sap-ref sap (+ i ,lane-offset))
-                                                  target)
-                                     ones)
-                                    zeros)))))
-                (loop while (<= (+ i 256) end)
-                      do (tally a 0) (tally b 32)
-                         (tally c 64) (tally d 96)
-                         (tally a 128) (tally b 160)
-                         (tally c 192) (tally d 224)
-                         (incf i 256))
-                (loop while (<= (+ i 32) end)
-                      do (tally a 0)
-                         (incf i 32)))
-              (let ((sum (avx2:u64.4+ (avx2:u64.4+ a b) (avx2:u64.4+ c d))))
-                (multiple-value-bind (l0 l1 l2 l3) (avx2:u64.4-values sum)
-                  (incf n (+ (the fixnum l0) (the fixnum l1)
-                             (the fixnum l2) (the fixnum l3)))))
-              (when (and (< i end) (>= (- end start) 32))
-                (let* ((tail-i (- end 32))
-                       (skip (- i tail-i))
-                       (mask (ash (the (unsigned-byte 32)
-                                       (%mask-8= (%load-8 sap tail-i) target))
-                                  (- skip))))
-                  (declare (type fixnum tail-i skip)
-                           (type (unsigned-byte 64) mask))
-                  (incf n (fpopcount mask))
-                  (setf i end))))
-           #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-           nil)))
+    (%count-u8-vectors)
     (loop while (< i end)
           do (when (= (sb-sys:sap-ref-8 sap i) byte)
                (incf n))
