@@ -144,8 +144,7 @@ if it is not a UTF-8 character."
 ;; taken for a word constituent, as in GNU grep.
 (declaim (inline word-or-invalid-p))
 (defun word-or-invalid-p (code utf8)
-  "True if CODE is a word character, or a negative code, which stands for a
-byte that is not valid UTF-8.  UTF8 says whether CODE is a Unicode character."
+  "True if CODE is a word character, or negative: a byte that is not UTF-8."
   (declare (type fixnum code))
   (or (< code 0) (word-code-p code utf8)))
 

@@ -102,10 +102,9 @@ where the row begins, plus two."
                  (incf count)))))))
 
 (defun make-line-dfa (regexp &optional (size +dfa-table-size+) backward)
-  "A DFA for REGEXP, or nil if it would be too large or REGEXP has a line
-delimiter other than newline.  SIZE is how many entries
-its transition table may grow to.  It is for one thread.  If BACKWARD, it
-reads from where a match ends towards where it begins."
+  "A DFA for REGEXP, or nil if too large or REGEXP ends lines with other than
+newline.  SIZE limits its table.  BACKWARD reads from the match end.  It is for
+one thread."
   (declare (type compiled-regexp regexp)
            (type fixnum size))
   (when (/= (re-line-delim regexp) 10)

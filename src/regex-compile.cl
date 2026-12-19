@@ -866,8 +866,7 @@
             (setf (sbit set byte) 1)))))))
 
 (defun pattern-text (octets utf8)
-  "OCTETS as a string: decoded as UTF-8 if UTF8 and they are, else a character
-for each byte."
+  "OCTETS as a string: UTF-8 decoded if UTF8, else a character per byte."
   (declare (type ub8-vector octets))
   (or (and utf8
            (handler-case (sb-ext:octets-to-string octets :external-format :utf-8)

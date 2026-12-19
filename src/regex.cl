@@ -406,7 +406,7 @@ ignoring case.")
   (setf (svref cache 0) entry))
 
 (defun same-pattern-p (a b)
-  "True if the patterns A and B are both strings or both octets, and equal."
+  "True if the patterns A and B are equal strings or equal octets."
   (cond ((and (stringp a) (stringp b)) (string= a b))
         ((and (typep a 'ub8-vector) (typep b 'ub8-vector))
          (equalp a b))))

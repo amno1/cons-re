@@ -137,7 +137,7 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
 ;;; AST construction
 
 (defun make-fold-twin-charset (letter twin)
-  "A charset of the ASCII LETTER, which folds, and of TWIN, that folds to it."
+  "A charset of the ASCII LETTER and its non-ASCII TWIN."
   (let ((charset (make-single-charset letter)))
     (setf (cs-ranges charset)
           (make-array 2 :element-type 'fixnum
@@ -400,7 +400,7 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
                 (+ 63 (integer-length hi)))))))
 
 (defun set-add-fold-twins (set)
-  "Add to SET the non-ASCII letters that fold to an ASCII letter it has."
+  "Add to SET the non-ASCII twins of the ASCII letters it has."
   (declare (type set-builder set))
   (when (and (sb-set-case-fold set) (sb-set-utf8 set))
     (loop for (letter . twin) in +fold-twins+

@@ -261,8 +261,7 @@ numbered anew so that the children of each state follow one another."
     (setf state (aref (links-fail links) state))))
 
 (defun %link-children (links state depth)
-  "Set the failure state and the match length of each child of STATE, which
-is DEPTH bytes from the root."
+  "Set the failure state and match length of the children of STATE, DEPTH deep."
   (declare (type set-links links)
            (type set-index state depth))
   (let ((fail (links-fail links))
@@ -512,8 +511,7 @@ number 0 is for the others, and no string holds a newline."
 
 (defun make-string-set (strings &key case-fold (utf8 t)
                                     (few +re-teddy-max-literals+))
-  "A set of STRINGS, if there are more than FEW, which the prefilter takes, and
-all can be in one; otherwise nil.  FEW is 0 for a set of any number."
+  "A set of STRINGS, or nil if there are FEW or fewer, or one does not fit."
   (when (nthcdr few strings)
     (let ((literals (loop for string in strings
                           for bytes = (%string-octets string case-fold utf8)
