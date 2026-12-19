@@ -40,7 +40,7 @@ Clone this repository and `character-classes` somewhere ASDF can find them, then
 
 After the compiled regexp and the buffer, `search-ub8` takes `start limit beg end stop registers`. The search tries match starts from `start` through `limit`, moving forward when `start <= limit` and backward (to the rightmost match start) when `start > limit`. The `beg` and `end` bounds mark the edges of the text for anchors such as `^`, `$`, and `\b`. A match cannot extend past `stop`, which may be less than `end`; any bytes between `stop` and `end` are inspected only as lookahead context for `\b`, `\<`, and `\>`, as in Emacs.
 
-If you only want to test at one position without scanning, call `match-ub8`. It attempts a match at `start` and returns the match end offset, or `-1` if it fails—so `ab` matches `"xab"` at `1` but not at `0`. For zero-copy searches over `mmap`-ed files or pinned buffers, `search-sap` and `match-sap` take a `system-area-pointer` instead of an octet vector, provided the underlying memory stays pinned for the duration of the call.
+If you only want to test at one position without scanning, call `match-ub8`. It attempts a match at `start` and returns the match end offset, or `nil` if it fails—so `ab` matches `"xab"` at `1` but not at `0`. For zero-copy searches over `mmap`-ed files or pinned buffers, `search-sap` and `match-sap` take a `system-area-pointer` instead of an octet vector, provided the underlying memory stays pinned for the duration of the call.
 
 ### Compilation options
 

@@ -27,6 +27,22 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
+;;; Results that are numbers
+;;
+;; The functions of the matchers that are called often return a fixnum, and
+;; say "no" with a negative one, so that the result needs no type test and is
+;; the same as what the machine code of the JIT returns in a register.  What
+;; a negative number means depends on the function:
+;;
+;;   %MATCH-IN-SAP-RAW  -1 no match; -(p + 3) no match, and the JIT found that
+;;                      a match cannot begin before p; the -2 of the JIT, for
+;;                      running out of stack, is dealt with inside it
+;;   %MATCH-SAP         -1 no match
+;;   SAP-PREV-CODEPOINT -1 the bytes before POS are not a UTF-8 character
+;;
+;; The functions that others call return NIL instead, as SEARCH-SAP,
+;; SEARCH-UB8, MATCH-SAP and MATCH-UB8 do.
+
 (defconstant +vm-stack-size+ 256)
 (defconstant +vm-stack-limit+ (ash 1 24))
 (defconstant +vm-small-counters+ 16)
@@ -104,7 +120,7 @@
 
 (defun sap-prev-codepoint (sap pos beg utf8)
   "Return the character code immediately preceding POS (>= BEG) in SAP, or -1
-if what precedes it is not a UTF-8 character."
+if it is not a UTF-8 character."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum pos beg)
            (optimize (speed 3) (safety 0)))
@@ -144,7 +160,7 @@ byte that is not valid UTF-8.  UTF8 says whether CODE is a Unicode character."
 ;; match that has failed often.
 
 (defconstant +vm-memo-after+ 2000
-  "The number of failures after which the choices of a match are remembered.")
+  "The number of failures b the choices of a match are remembered.")
 
 (defvar *kept-stack* nil
   "A cons of the largest backtracking stack of a search, or nil.")
@@ -749,10 +765,10 @@ when JIT fail-skip identifies fail-pos past a leading disjoint [cs]+ run."
   (vm-body))
 
 (declaim (ftype (function (t t t t t t t) (values fixnum &optional))
-                match-sap))
-(defun match-sap (regexp sap start beg end stop registers)
+                %match-sap))
+(defun %match-sap (regexp sap start beg end stop registers)
   "Match REGEXP at START in SAP[BEG..END) bounded by STOP.
-Returns the exclusive match end position, or -1."
+Return where the match ends, or -1 if there is none; MATCH-SAP returns nil."
   (declare (type compiled-regexp regexp)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start beg end stop)
@@ -761,6 +777,15 @@ Returns the exclusive match end position, or -1."
   (let ((res (%match-in-sap-raw regexp sap start beg end stop registers)))
     (declare (type fixnum res))
     (if (>= res 0) res -1)))
+
+(declaim (ftype (function (t t t t t t t) (values (or null fixnum) &optional))
+                match-sap))
+(defun match-sap (regexp sap start beg end stop registers)
+  "Match REGEXP at START in SAP[BEG..END) bounded by STOP.
+Return where the match ends, or nil if there is none."
+  (let ((end-of-match (%match-sap regexp sap start beg end stop registers)))
+    (declare (type fixnum end-of-match))
+    (and (>= end-of-match 0) end-of-match)))
 
 (declaim (inline fastmap-has-p))
 (defun fastmap-has-p (code lo hi others case-fold utf8)
@@ -938,7 +963,7 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
                                                            case-fold utf8)))))
                                 t)))
                 (when (and tried
-                           (>= (match-sap regexp sap position beg end stop
+                           (>= (%match-sap regexp sap position beg end stop
                                              registers)
                                0))
                   (return position))

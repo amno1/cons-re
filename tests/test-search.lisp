@@ -58,7 +58,7 @@
         ;; not within a character
         unless (and (< position end)
                     (= #x80 (logand #xC0 (sb-sys:sap-ref-8 sap position))))
-          when (>= (cons-re::match-sap regexp sap position 0 end end
+          when (>= (cons-re::%match-sap regexp sap position 0 end end
                                           registers)
                    0)
             return position))
@@ -142,7 +142,7 @@ from its last string, and count those it is for."
                               :initial-element (char-code #\a))))
     (setf (aref text 40) (char-code #\-))
     (sb-sys:with-pinned-objects (text)
-      (let ((end (cons-re::match-sap regexp (sb-sys:vector-sap text) 0 0
+      (let ((end (cons-re::%match-sap regexp (sb-sys:vector-sap text) 0 0
                                         41 41
                                         (make-regexp-registers regexp))))
         (format t "nested loops: the match ends at ~d, should be 40~%" end)

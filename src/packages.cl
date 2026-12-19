@@ -66,6 +66,7 @@
    #:%lut-mask
    #:%mask-8=
    #:%match-in-sap-raw
+   #:%match-sap
    #:%nonascii-mask-8
    #:%regex-jit-enabled-p
    #:+re-exactn+

@@ -137,6 +137,13 @@ number of lines."
            (first (forward pattern text :dialect :ere :case-fold t))
            start)))
 
+;; the match at one place gives where it ends, or nil
+(let* ((regexp (compile-regexp "ab"))
+       (text (octets "xab"))
+       (registers (make-regexp-registers regexp)))
+  (check "match-ub8 at 1" (match-ub8 regexp text 1 0 3 3 registers) 3)
+  (check "match-ub8 at 0" (match-ub8 regexp text 0 0 3 3 registers) nil))
+
 ;; the counter loops of the JIT and of the VM agree, with and without a loop
 ;; that takes nothing
 (dolist (case (quote (("(a|b){1,5000}c" 300 99)
