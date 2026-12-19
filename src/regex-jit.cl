@@ -586,6 +586,8 @@ halves: the bytes from 0, LO64, and from 64, HI64.  JUMP is as for
 EMIT-BIT-TEST.  The test of the right half ends by going to DONE, which the
 caller puts where the code goes on."
     (declare (type x64-buf xb)
+             (type (unsigned-byte 64) lo64)
+             (type (unsigned-byte 64) hi64)
              (type hash-table labels))
     (let ((high (gensym "HI")))
       ;; cmp eax, 64 ; jae high
@@ -600,6 +602,8 @@ caller puts where the code goes on."
     "Emit the test that the byte in EAX is in the set of LO64 and HI64, which
 is not negated.  Jump to FAIL-LABEL if it is not."
     (declare (type x64-buf xb)
+             (type (unsigned-byte 64) lo64)
+             (type (unsigned-byte 64) hi64)
              (type hash-table labels))
     ;; cmp eax, 127 ; ja fail
     (emit-compare-eax xb #x7f)
@@ -623,6 +627,8 @@ is not negated.  Jump to FAIL-LABEL if it is not."
     "Emit the test that the byte in EAX is not in the set of LO64 and HI64.  A
 byte above 127 never is.  Jump to FAIL-LABEL if it is in the set."
     (declare (type x64-buf xb)
+             (type (unsigned-byte 64) lo64)
+             (type (unsigned-byte 64) hi64)
              (type hash-table labels))
     (let ((done (gensym "OK")))
       ;; cmp eax, 127 ; ja done
@@ -872,7 +878,7 @@ BITS, which is a set of ASCII bytes.  It may be a string, or a set."
 for the position where the run ended."
     (declare (type u32-vector ops)
              (type fixnum pc nops))
-    (loop for k from pc below nops
+    (loop for k of-type fixnum from pc below nops
           for op = (re-word-op (aref ops k))
           never (or (= op +re-begline+) (= op +re-begbuf+)
                     (= op +re-wordbound+) (= op +re-notwordbound+)
@@ -988,13 +994,13 @@ it already, so that a caller may start after it.  Else return nil."
   (defun %make-jit-code (regexp has-bt)
     "Return what is needed to emit the code of REGEXP, which has to backtrack
 if HAS-BT."
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
     (let* ((ops (re-ops regexp))
            (consts (re-consts regexp))
            (case-fold (re-case-fold regexp))
            (ncounters (re-counter-count regexp))
            (counting (and has-bt (zerop ncounters) (not (%jit-backref-p ops))))
            (pf-skip (%jit-prefilter-skip regexp has-bt)))
+      (declare (type (unsigned-byte 24) ncounters))
       (make-jit-code
        :ops ops
        :consts consts
@@ -1072,7 +1078,8 @@ the room for the counters, and rbx and r14."
     "Return the set that the instruction OP, with operand A, takes characters
 from.  It is one of the instructions for a set and the ones for a syntax
 class."
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (declare (type fixnum op a)
+             (type simple-vector consts))
     (cond ((or (= op +re-charset+) (= op +re-skip-charset+))
            (svref consts a))
           ((or (= op +re-syntaxspec+) (= op +re-skip-syntax+))
@@ -1083,8 +1090,8 @@ class."
   (defun %jit-emit-one-of-set (j op a)
     "Emit the instruction OP that takes one character of a set."
     (declare (type jit-code j)
-             (type fixnum op)
-             (type fixnum a))
+             (type (unsigned-byte 8) op)
+             (type (signed-byte 24) a))
     (let ((xb (jc-xb j))
           (fail (jc-fail j)))
       (emit-check-avail xb 1 fail)
@@ -1097,8 +1104,8 @@ class."
   (defun %jit-emit-set-loop (j op a)
     "Emit the instruction OP that takes characters of a set as long as it can."
     (declare (type jit-code j)
-             (type fixnum op)
-             (type fixnum a))
+             (type (unsigned-byte 8) op)
+             (type (signed-byte 24) a))
     (let ((xb (jc-xb j))
           (labels (jc-labels j))
           (top (gensym "SC"))
@@ -1177,9 +1184,8 @@ the delimiter."
     "Emit the instruction at PC that goes on, and leaves a choice to go on at
 A instructions after it."
     (declare (type jit-code j)
-             (type fixnum pc)
-             (type fixnum a))
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+             (type (unsigned-byte 32) pc)
+             (type (signed-byte 24) a))
     (let ((xb (jc-xb j))
           (byte (%jit-needed-byte (jc-ops j) (jc-consts j) (+ pc a)
                                   (jc-case-fold j)))
@@ -1237,9 +1243,8 @@ round again.  It does if the counter is below the least number, and does not
 if it has reached the most, or if the last round took nothing.  Else it may
 do either, and the exit is left as a choice."
     (declare (type jit-code j)
-             (type fixnum pc)
-             (type fixnum a))
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+             (type (unsigned-byte 32) pc)
+             (type (signed-byte 24) a))
     (let* ((xb (jc-xb j))
            (ops (jc-ops j))
            (minimum (re-signed-32 (aref ops (+ pc 1))))
@@ -1271,9 +1276,8 @@ do either, and the exit is left as a choice."
     "Emit the instruction at PC that counts a round of the loop of counter A,
 and goes back to the loop."
     (declare (type jit-code j)
-             (type fixnum pc)
-             (type fixnum a))
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+             (type (unsigned-byte 32) pc)
+             (type (signed-byte 24) a))
     (let ((xb (jc-xb j))
           (head-pc (+ pc (re-signed-32 (aref (jc-ops j) (+ pc 1))))))
       (emit-save-counter-undo xb a (jc-labels j))
@@ -1286,10 +1290,9 @@ and goes back to the loop."
     "Emit the instruction OP at PC, with operand A, if it is one that tests the
 position, keeps a group or a counter, or goes somewhere."
     (declare (type jit-code j)
-             (type fixnum pc)
-             (type fixnum op)
-             (type fixnum a))
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+             (type (unsigned-byte 32) pc)
+             (type (unsigned-byte 8) op)
+             (type (signed-byte 24) a))
     (let ((xb (jc-xb j))
           (labels (jc-labels j)))
       (cond
@@ -1333,7 +1336,7 @@ position, keeps a group or a counter, or goes somewhere."
   (defun %jit-emit-instruction (j pc)
     "Emit the instruction at PC."
     (declare (type jit-code j)
-             (type fixnum pc))
+             (type (unsigned-byte 32) pc))
     (let* ((xb (jc-xb j))
            (consts (jc-consts j))
            (word (aref (jc-ops j) pc))
@@ -1372,7 +1375,6 @@ position, keeps a group or a counter, or goes somewhere."
     "Emit all the instructions.  Return where the code is entered by a caller
 that has found the first string already, or -1, and the length of the string."
     (declare (type jit-code j))
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
     (let ((xb (jc-xb j))
           (ops (jc-ops j)))
       (loop with entry = -1
@@ -1482,6 +1484,12 @@ and the address to go on at."
 page so that it can be run but not written.  Keep its address in REGEXP, with
 ENTRY and SKIP-LENGTH if ENTRY is not -1, and free the page when REGEXP is.
 Return the address, or nil if there is no page."
+    (declare (type compiled-regexp regexp)
+             (type x64-buf xb)
+             (type fixnum entry skip-length))
+    ;; Keeping a SAP in REGEXP, and in the function that frees the page,
+    ;; makes the compiler box it.  That is a note for each SAP, and it
+    ;; cannot be avoided.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
     (let* ((code (xb-bytes xb))
            (n (length code))
@@ -1517,8 +1525,7 @@ and the page is freed when REGEXP is.  Return the address, or nil.
 If the prefilter of REGEXP is its first string, REGEXP also gets a second
 entry that begins after that string, and its length.  A caller that has found
 the string can start there."
-    (declare (type compiled-regexp regexp)
-             (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (declare (type compiled-regexp regexp))
     (multiple-value-bind (eligible has-bt) (%jit-analyze-ops regexp)
       (when eligible
         (let ((j (%make-jit-code regexp has-bt)))
