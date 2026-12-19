@@ -239,17 +239,16 @@ of MAKE-ENDING-DFA, START begins a line, and the last line may lack a newline."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
-  (let ((from start))
-    (declare (type fixnum from))
-    (loop while (< from end)
-          do (let* ((newline (simd-find-u8-sap-forward sap from end 10))
-                    (stop (if (< newline 0) end newline)))
-               (declare (type fixnum newline stop))
-               ;; nil when a match ends at the end of the line
-               (unless (%match-ending-p dfa sap from stop stop)
-                 (return-from line-end-search from))
-               (setf from (1+ stop))))
-    end))
+  (loop with from of-type fixnum = start
+        while (< from end)
+        do (let* ((newline (simd-find-u8-sap-forward sap from end 10))
+                  (stop (if (< newline 0) end newline)))
+             (declare (type fixnum newline stop))
+             ;; nil when a match ends at the end of the line
+             (unless (%match-ending-p dfa sap from stop stop)
+               (return-from line-end-search from))
+             (setf from (1+ stop)))
+        finally (return end)))
 
 ;;; regex-suffix.cl ends here
 

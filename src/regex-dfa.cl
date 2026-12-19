@@ -152,23 +152,23 @@ a line's edge, :word, :other or :high."
 The second value is true if the match state is reached."
   (declare (type nfa nfa)
            (type list states))
-  (let ((seen (make-hash-table))
-        (found '())
-        (matched nil))
-    (loop while states
-          do (let ((state (pop states)))
-               (unless (gethash state seen)
-                 (setf (gethash state seen) t)
-                 (ecase (aref (nfa-kinds nfa) state)
-                   (:byte (push state found))
-                   (:match (setf matched t))
-                   (:split (push (aref (nfa-next nfa) state) states)
-                           (push (aref (nfa-other nfa) state) states))
-                   (:assert (when (%holdsp (aref (nfa-args nfa) state)
-                                           before after)
-                              (push (aref (nfa-next nfa) state)
-                                    states)))))))
-    (values found matched)))
+  (loop with seen = (make-hash-table)
+        with found = '()
+        with matched = nil
+        while states
+        do (let ((state (pop states)))
+             (unless (gethash state seen)
+               (setf (gethash state seen) t)
+               (ecase (aref (nfa-kinds nfa) state)
+                 (:byte (push state found))
+                 (:match (setf matched t))
+                 (:split (push (aref (nfa-next nfa) state) states)
+                         (push (aref (nfa-other nfa) state) states))
+                 (:assert (when (%holdsp (aref (nfa-args nfa) state)
+                                         before after)
+                            (push (aref (nfa-next nfa) state)
+                                  states))))))
+        finally (return (values found matched))))
 
 (defun %state-key (context states)
   "A name for the set of STATES after a byte of CONTEXT."
@@ -343,25 +343,24 @@ reached, nil if it gave up."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end entry))
-  (let ((table (dfa-table dfa))
-        (classes (dfa-classes dfa))
-        (at start))
-    (declare (type fixnum at))
-    (loop while (< at end)
-          do (let* ((byte (sb-sys:sap-ref-8 sap at))
-                    (next (aref table (+ entry -2 (aref classes byte)))))
-               (when (= next +dfa-unknown+)
-                 (let ((made (%make-transition dfa entry byte)))
-                   (unless made
-                     (return-from %run-dfa (values at nil)))
-                   ;; the table may have been replaced
-                   (setf next made
-                         table (dfa-table dfa))))
-               (when (= next +dfa-match+)
-                 (return-from %run-dfa (values at +dfa-match+)))
-               (setf entry next)
-               (incf at)))
-    (values at entry)))
+  (loop with table = (dfa-table dfa)
+        with classes = (dfa-classes dfa)
+        with at of-type fixnum = start
+        while (< at end)
+        do (let* ((byte (sb-sys:sap-ref-8 sap at))
+                  (next (aref table (+ entry -2 (aref classes byte)))))
+             (when (= next +dfa-unknown+)
+               (let ((made (%make-transition dfa entry byte)))
+                 (unless made
+                   (return-from %run-dfa (values at nil)))
+                 ;; the table may have been replaced
+                 (setf next made
+                       table (dfa-table dfa))))
+             (when (= next +dfa-match+)
+               (return-from %run-dfa (values at +dfa-match+)))
+             (setf entry next)
+             (incf at))
+        finally (return (values at entry))))
 
 ;;; Four pieces side by side
 ;;;

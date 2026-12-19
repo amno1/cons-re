@@ -186,10 +186,10 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
 (defun odd-backslashes-before-p (parser at)
   (declare (type re-parser parser)
            (type fixnum at))
-  (let ((start at))
-    (loop while (and (> at 0) (= (rp-ref parser (1- at)) 92))
-          do (decf at))
-    (oddp (- start at))))
+  (loop with start = at
+        while (and (> at 0) (= (rp-ref parser (1- at)) 92))
+        do (decf at)
+        finally (return (oddp (- start at)))))
 
 (declaim (inline at-line-start-p at-line-end-p parse-caret parse-dollar))
 (defun at-line-start-p (parser)
@@ -294,10 +294,10 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
            (type (unsigned-byte 32) first last))
   (when (>= first 128)
     (return-from set-add-range (set-add-non-ascii set first last)))
-  (let ((top (min 127 last)))
-    (loop for code from first to top
-          do (set-bit set (set-translate set code)))
-    (set-add-non-ascii set (1+ top) last)))
+  (loop with top = (min 127 last)
+        for code from first to top
+        do (set-bit set (set-translate set code))
+        finally (return (set-add-non-ascii set (1+ top) last))))
 
 (defun set-add-class (set class)
   (declare (type set-builder set)
