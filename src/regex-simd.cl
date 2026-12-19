@@ -1132,6 +1132,179 @@ one byte is searched with a single load."
       (simd-find-literal-sap-forward
        sap start end literal rare-a rare-b case-fold)))
 
+;; PREFILTER-CANDIDATE-SAP looks at the kind of the prefilter and calls one of
+;; the functions below.  They are inline, so that it is one function in the
+;; end.  A search goes forward if FROM is not after LIMIT, and else backward.
+;; LOW and HIGH are the places in order.
+
+(declaim (inline %candidate-bol %candidate-literal %lead-in-set-p
+                 %candidate-lead-forward %candidate-lead-backward
+                 %candidate-teddy))
+
+(defun %candidate-bol (regexp sap from limit beg end forward)
+  "The next place that begins a line, or -1, for a prefilter that is ^."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum from limit beg end)
+           (optimize (speed 3) (safety 0)))
+  (let ((delim (re-line-delim regexp)))
+    (declare (type (unsigned-byte 8) delim))
+    (cond
+      ((or (= from beg) (= (sb-sys:sap-ref-8 sap (1- from)) delim)) from)
+      (forward
+       (let ((found (simd-find-u8-sap-forward sap from (min limit end) delim)))
+         (if (< found 0) -1 (1+ found))))
+      (t
+       (let ((found (simd-find-u8-sap-backward
+                     sap (max beg (1- limit)) (1- from) delim)))
+         (cond ((>= found 0) (1+ found))
+               ((<= limit beg) beg)
+               (t -1)))))))
+
+(defun %candidate-literal (pf sap low high stop forward)
+  "The next place of a string, or -1, for a prefilter that is a string."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum low high stop)
+           (optimize (speed 3) (safety 0)))
+  (let* ((literal (the ub8-vector (pf-lit pf)))
+         (offset (pf-offset pf))
+         (lit-from (+ low offset))
+         (lit-to (min (+ high offset 1) (- (+ stop 1) (length literal)))))
+    (declare (type fixnum offset lit-from lit-to))
+    (if (>= lit-from lit-to)
+        -1
+        (let ((found (if forward
+                         (simd-find-literal-sap-forward
+                          sap lit-from lit-to literal
+                          (pf-rare-a pf) (pf-rare-b pf) (pf-case-fold pf))
+                         (simd-find-literal-sap-backward
+                          sap lit-from lit-to literal
+                          (pf-rare-a pf) (pf-rare-b pf) (pf-case-fold pf)))))
+          (if (< found 0) -1 (the fixnum (- found offset)))))))
+
+(defun %lead-in-set-p (byte lo64 hi64)
+  "True if BYTE is in the set of ASCII bytes with the bits LO64 and HI64."
+  (declare (type (unsigned-byte 8) byte)
+           (type (unsigned-byte 64) lo64 hi64))
+  (cond ((< byte 64) (logbitp byte lo64))
+        ((< byte 128) (logbitp (- byte 64) hi64))
+        (t nil)))
+
+(defun %candidate-lead-forward (pf sap low high stop)
+  "The next start of a run of a set before a string, or -1, going forward.
+The string is looked for, and the run is followed back from it."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum low high stop)
+           (optimize (speed 3) (safety 0)))
+  (let* ((literal (the ub8-vector (pf-lit pf)))
+         (lit-len (length literal))
+         (lead-min (pf-lead-min pf))
+         (lo64 (pf-lead-lo pf))
+         (hi64 (pf-lead-hi pf))
+         (cf (pf-case-fold pf))
+         (b0 (aref literal 0))
+         (rare-a (pf-rare-a pf))
+         (rare-b (pf-rare-b pf)))
+    (declare (type ub8-vector literal)
+             (type fixnum lit-len lead-min rare-a rare-b)
+             (type (unsigned-byte 64) lo64 hi64)
+             (type (unsigned-byte 8) b0))
+    (loop with lit-scan of-type fixnum = (+ low lead-min)
+          with lit-end of-type fixnum = (- (+ stop 1) lit-len)
+          while (< lit-scan lit-end)
+          for lpos of-type fixnum
+            = (if (= lit-len 1)
+                  (if (and cf (<= 97 b0 122))
+                      (simd-find-bytes2-u8-sap-forward
+                       sap lit-scan lit-end b0 (- b0 32))
+                      (simd-find-u8-sap-forward
+                       sap lit-scan lit-end b0))
+                  (simd-find-literal-sap-forward
+                   sap lit-scan lit-end literal rare-a rare-b cf))
+          do (when (< lpos 0)
+               (return -1))
+             (let ((s lpos))
+               (declare (type fixnum s))
+               (loop while (and (> s low)
+                                (%lead-in-set-p
+                                 (sb-sys:sap-ref-8 sap (1- s)) lo64 hi64))
+                     do (decf s))
+               (when (> s high)
+                 (return -1))
+               (when (>= (- lpos s) lead-min)
+                 (return s))
+               (setf lit-scan (1+ lpos)))
+          finally (return -1))))
+
+(defun %candidate-lead-backward (pf sap low high beg stop)
+  "The next start of a run of a set before a string, or -1, going backward."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum low high beg stop)
+           (optimize (speed 3) (safety 0)))
+  (let* ((literal (the ub8-vector (pf-lit pf)))
+         (lit-len (length literal))
+         (lead-min (pf-lead-min pf))
+         (lo64 (pf-lead-lo pf))
+         (hi64 (pf-lead-hi pf))
+         (cf (pf-case-fold pf))
+         (b0 (aref literal 0))
+         (rare-a (pf-rare-a pf))
+         (rare-b (pf-rare-b pf)))
+    (declare (type ub8-vector literal)
+             (type fixnum lit-len lead-min rare-a rare-b)
+             (type (unsigned-byte 64) lo64 hi64)
+             (type (unsigned-byte 8) b0))
+    (let ((lit-floor (+ low lead-min))
+          (lit-end (- (+ stop 1) lit-len)))
+      (declare (type fixnum lit-floor lit-end))
+      (loop while (> lit-end lit-floor)
+            for lpos of-type fixnum
+              = (if (= lit-len 1)
+                    (if (and cf (<= 97 b0 122))
+                        (simd-find-bytes2-u8-sap-backward
+                         sap lit-floor lit-end b0 (- b0 32))
+                        (simd-find-u8-sap-backward
+                         sap lit-floor lit-end b0))
+                    (simd-find-literal-sap-backward
+                     sap lit-floor lit-end literal rare-a rare-b cf))
+            do (when (< lpos 0)
+                 (return -1))
+               (let ((s lpos))
+                 (declare (type fixnum s))
+                 (loop while (and (> s beg)
+                                  (%lead-in-set-p
+                                   (sb-sys:sap-ref-8 sap (1- s)) lo64 hi64))
+                       do (decf s))
+                 ;; the last start in the run that is also in [LOW, HIGH]
+                 (let ((start (min high (- lpos lead-min))))
+                   (declare (type fixnum start))
+                   (when (and (>= start low) (>= start s))
+                     (return start)))
+                 (setf lit-end lpos))
+            finally (return -1)))))
+
+(defun %candidate-teddy (pf sap low high stop forward)
+  "The next place of one of many strings, or -1."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum low high stop)
+           (optimize (speed 3) (safety 0)))
+  (let ((literals (the simple-vector (pf-lit pf)))
+        (min-len (pf-teddy-min-len pf)))
+    (if forward
+        (let ((teddy-stop (min stop (+ high min-len))))
+          (declare (type fixnum teddy-stop))
+          (simd-find-teddy-sap-forward
+           sap low teddy-stop literals
+           (pf-teddy-wide0 pf) (pf-teddy-wide1 pf)
+           min-len (pf-case-fold pf)))
+        (simd-find-teddy-sap-backward
+         sap low (1+ (min high (- stop min-len)))
+         literals stop (pf-case-fold pf)))))
+
 (declaim (ftype (function (compiled-regexp sb-sys:system-area-pointer
                            fixnum fixnum fixnum fixnum fixnum)
                           (values fixnum &optional))
@@ -1150,121 +1323,13 @@ one byte is searched with a single load."
     (declare (type fixnum low high))
     (case kind
       (:none from)
-      (:bol
-       (let ((delim (re-line-delim regexp)))
-         (declare (type (unsigned-byte 8) delim))
-         (cond
-           ((or (= from beg) (= (sb-sys:sap-ref-8 sap (1- from)) delim)) from)
-           (forward
-            (let ((found (simd-find-u8-sap-forward sap from (min limit end) delim)))
-              (if (< found 0) -1 (1+ found))))
-           (t
-            (let ((found (simd-find-u8-sap-backward sap (max beg (1- limit)) (1- from) delim)))
-              (cond ((>= found 0) (1+ found))
-                    ((<= limit beg) beg)
-                    (t -1)))))))
-      (:literal
-       (let* ((literal (the ub8-vector (pf-lit pf)))
-              (offset (pf-offset pf))
-              (lit-from (+ low offset))
-              (lit-to (min (+ high offset 1) (- (+ stop 1) (length literal)))))
-         (declare (type fixnum offset lit-from lit-to))
-         (if (>= lit-from lit-to)
-             -1
-             (let ((found (if forward
-                              (simd-find-literal-sap-forward
-                               sap lit-from lit-to literal
-                               (pf-rare-a pf) (pf-rare-b pf) (pf-case-fold pf))
-                              (simd-find-literal-sap-backward
-                               sap lit-from lit-to literal
-                               (pf-rare-a pf) (pf-rare-b pf) (pf-case-fold pf)))))
-               (if (< found 0) -1 (- found offset))))))
+      (:bol (%candidate-bol regexp sap from limit beg end forward))
+      (:literal (%candidate-literal pf sap low high stop forward))
       (:lead-cs-literal
-       (let* ((literal (the ub8-vector (pf-lit pf)))
-              (lit-len (length literal))
-              (lead-min (pf-lead-min pf))
-              (lo64 (pf-lead-lo pf))
-              (hi64 (pf-lead-hi pf))
-              (cf (pf-case-fold pf))
-              (b0 (aref literal 0))
-              (rare-a (pf-rare-a pf))
-              (rare-b (pf-rare-b pf)))
-         (declare (type ub8-vector literal)
-                  (type fixnum lit-len lead-min rare-a rare-b)
-                  (type (unsigned-byte 64) lo64 hi64)
-                  (type (unsigned-byte 8) b0))
-         (flet ((in-lead-cs-p (byte)
-                  (declare (type (unsigned-byte 8) byte))
-                  (cond ((< byte 64) (logbitp byte lo64))
-                        ((< byte 128) (logbitp (- byte 64) hi64))
-                        (t nil))))
-           (declare (inline in-lead-cs-p))
-           (if forward
-               (loop with lit-scan of-type fixnum = (+ low lead-min)
-                     with lit-end of-type fixnum = (- (+ stop 1) lit-len)
-                     while (< lit-scan lit-end)
-                     for lpos of-type fixnum
-                       = (if (= lit-len 1)
-                             (if (and cf (<= 97 b0 122))
-                                 (simd-find-bytes2-u8-sap-forward
-                                  sap lit-scan lit-end b0 (- b0 32))
-                                 (simd-find-u8-sap-forward
-                                  sap lit-scan lit-end b0))
-                             (simd-find-literal-sap-forward
-                              sap lit-scan lit-end literal rare-a rare-b cf))
-                     do (when (< lpos 0)
-                          (return -1))
-                        (let ((s lpos))
-                          (declare (type fixnum s))
-                          (loop while (and (> s low)
-                                           (in-lead-cs-p (sb-sys:sap-ref-8 sap (1- s))))
-                                do (decf s))
-                          (when (> s high)
-                            (return -1))
-                          (when (>= (- lpos s) lead-min)
-                            (return s))
-                          (setf lit-scan (1+ lpos)))
-                     finally (return -1))
-               (let ((lit-floor (+ low lead-min))
-                     (lit-end (- (+ stop 1) lit-len)))
-                 (declare (type fixnum lit-floor lit-end))
-                 (loop while (> lit-end lit-floor)
-                       for lpos of-type fixnum
-                         = (if (= lit-len 1)
-                               (if (and cf (<= 97 b0 122))
-                                   (simd-find-bytes2-u8-sap-backward
-                                    sap lit-floor lit-end b0 (- b0 32))
-                                   (simd-find-u8-sap-backward
-                                    sap lit-floor lit-end b0))
-                               (simd-find-literal-sap-backward
-                                sap lit-floor lit-end literal rare-a rare-b cf))
-                       do (when (< lpos 0)
-                            (return -1))
-                          (let ((s lpos))
-                            (declare (type fixnum s))
-                            (loop while (and (> s beg)
-                                             (in-lead-cs-p (sb-sys:sap-ref-8 sap (1- s))))
-                                  do (decf s))
-                            ;; the last start in the run that is also in [LOW, HIGH]
-                            (let ((start (min high (- lpos lead-min))))
-                              (declare (type fixnum start))
-                              (when (and (>= start low) (>= start s))
-                                (return start)))
-                            (setf lit-end lpos))
-                       finally (return -1)))))))
-      (:teddy
-       (let ((literals (the simple-vector (pf-lit pf)))
-             (min-len (pf-teddy-min-len pf)))
-         (if forward
-             (let ((teddy-stop (min stop (+ high min-len))))
-               (declare (type fixnum teddy-stop))
-               (simd-find-teddy-sap-forward
-                sap low teddy-stop literals
-                (pf-teddy-wide0 pf) (pf-teddy-wide1 pf)
-                min-len (pf-case-fold pf)))
-             (simd-find-teddy-sap-backward
-              sap low (1+ (min high (- stop min-len)))
-              literals stop (pf-case-fold pf)))))
+       (if forward
+           (%candidate-lead-forward pf sap low high stop)
+           (%candidate-lead-backward pf sap low high beg stop)))
+      (:teddy (%candidate-teddy pf sap low high stop forward))
       (t
        (let ((to (min (1+ high) stop)))
          (run-sap-byte-prefilter
