@@ -611,8 +611,7 @@ first one where a literal is."
          (setf i vec-limit))))
 
   (defun %teddy-pair-search (width)
-    "The code for literals of two bytes or more, with tables for two bytes.
-After it comes the code for the first byte only, in the same form."
+    "The code for literals of two bytes or more, with tables for two bytes."
     `(sb-sys:with-pinned-objects (wide0 wide1)
        (let* ((t0 (sb-sys:vector-sap wide0))
               (lo0 (%load-8 t0 0))
@@ -624,8 +623,7 @@ After it comes the code for the first byte only, in the same form."
               (vec-limit (min limit (- stop 1))))
          (declare (type fixnum vec-limit))
          ,(%teddy-pair-loop width)
-         ,(%teddy-pair-tail width))
-       ,(%teddy-single-search width)))
+         ,(%teddy-pair-tail width))))
 
   (defun %teddy-single-loop (width)
     "The code that reads whole vectors, with the table of the first byte."
@@ -658,13 +656,15 @@ After it comes the code for the first byte only, in the same form."
          ,(%teddy-single-tail width)))))
 
 (defmacro %teddy-vector-search ()
-  "Search the whole vectors of SAP from I, if the build has vectors.  Only
-literals of two bytes or more, with tables for two bytes, are searched in
-vectors.  The loop after the macro does the rest."
+  "Search the whole vectors of SAP from I, if the build has vectors.  With
+tables for two bytes and literals of two bytes or more, the first two bytes
+are looked at.  Else it is the first byte.  The loop after the macro does the
+rest."
   (let ((width (regex-simd-width 1)))
     (when (plusp width)
       `(if (and wide1 (>= min-len 2))
-           ,(%teddy-pair-search width)))))
+           ,(%teddy-pair-search width)
+           ,(%teddy-single-search width)))))
 
 (defun simd-find-teddy-sap-forward (sap start stop literals wide0 wide1
                                     min-len case-fold)
