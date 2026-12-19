@@ -108,13 +108,12 @@
 
 (defmacro %mask-range-8 (v lo-v span-v zero-v)
   "Bitmask of lanes in V with unsigned (V - LO-V) <= SPAN-V."
+  (declare (ignorable zero-v))
   (cond
     ((simd-backend-p "avx512")
      #+cons-re-avx512bw
-     (progn
-       (when (null zero-v) nil)
-       `(avx512bw:m8.64-value
-         (avx512bw:u8.64-mask<= (avx512bw:u8.64- ,v ,lo-v) ,span-v)))
+     `(avx512bw:m8.64-value
+       (avx512bw:u8.64-mask<= (avx512bw:u8.64- ,v ,lo-v) ,span-v))
      #-cons-re-avx512bw
      (error "AVX-512BW not available"))
     ((simd-backend-p "avx2")
@@ -224,23 +223,18 @@
 
 ;;; Zero-copy SAP search kernels
 
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun kernel-option (name options)
-    (loop for (key value) on options by #'cddr
-          when (string-equal key name) return value)))
-
 (defmacro define-sap-kernel (name parameters &rest options)
   "Define NAME-forward and NAME-backward over (SAP START END . PARAMETERS).
 
 The option :reach is how far past a place the mask reads, less one vector."
   (declare (type symbol name))
-  (let* ((pinned (kernel-option "pinned" options))
-         (prepare (kernel-option "prepare" options))
-         (mask (kernel-option "mask" options))
-         (test (kernel-option "test" options))
-         (declarations (kernel-option "declarations" options))
-         (exact (kernel-option "exact" options))
-         (reach (or (kernel-option "reach" options) 0))
+  (let* ((pinned (getf options :pinned))
+         (prepare (getf options :prepare))
+         (mask (getf options :mask))
+         (test (getf options :test))
+         (declarations (getf options :declarations))
+         (exact (getf options :exact))
+         (reach (or (getf options :reach) 0))
          (width (regex-simd-width 1))
          (forward (intern (concatenate 'string (string name) "-FORWARD")))
          (backward (intern (concatenate 'string (string name) "-BACKWARD"))))
