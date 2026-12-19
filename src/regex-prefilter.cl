@@ -177,24 +177,26 @@ ITEMS are the nodes that the pattern matches in sequence."
 to the eight buckets in turn, or in runs of neighbours if RUNS."
   (declare (type simple-vector literals)
            (type fixnum pos))
-  (let ((count (length literals))
-        (lo (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0))
-        (hi (make-array 16 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (loop for lit across literals
-          for idx of-type (unsigned-byte 24) from 0
-          for bit of-type (unsigned-byte 8)
-            = (ash 1 (the (integer 0 7)
-                          (if runs (floor (* idx 8) count) (logand idx 7))))
-          for b of-type (unsigned-byte 8) = (aref (the ub8-vector lit) pos)
-          do (flet ((add-byte (byte)
-                      (setf (aref lo (logand byte 15))
-                            (logior (aref lo (logand byte 15)) bit)
-                            (aref hi (ash byte -4))
-                            (logior (aref hi (ash byte -4)) bit))))
-               (add-byte b)
-               (when (and case-fold (<= 97 b 122))
-                 (add-byte (- b 32)))))
-    (widen-nibble-luts lo hi)))
+  (loop with count = (length literals)
+        with lo = (make-array 16 :element-type '(unsigned-byte 8)
+                                 :initial-element 0)
+        with hi = (make-array 16 :element-type '(unsigned-byte 8)
+                                 :initial-element 0)
+        for lit across literals
+        for idx of-type (unsigned-byte 24) from 0
+        for bit of-type (unsigned-byte 8)
+          = (ash 1 (the (integer 0 7)
+                        (if runs (floor (* idx 8) count) (logand idx 7))))
+        for b of-type (unsigned-byte 8) = (aref (the ub8-vector lit) pos)
+        do (flet ((add-byte (byte)
+                    (setf (aref lo (logand byte 15))
+                          (logior (aref lo (logand byte 15)) bit)
+                          (aref hi (ash byte -4))
+                          (logior (aref hi (ash byte -4)) bit))))
+             (add-byte b)
+             (when (and case-fold (<= 97 b 122))
+               (add-byte (- b 32))))
+        finally (return (widen-nibble-luts lo hi))))
 
 (defun teddy-prefilter (ast case-fold utf8)
   "Build a :teddy prefilter for literal alternations when applicable, else NIL."
@@ -259,18 +261,18 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
 (defun charset-first-set (charset case-fold utf8)
   ;; The ASCII set is a 128-bit integer: its arithmetic is out of line.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((set 0)
-        (mask (cs-class-mask charset))
-        (negated (cs-negated charset)))
-    (loop for code below 128
-          for held = (charset-matches-ascii-p charset code case-fold utf8)
-          when (if negated (not held) held)
-            do (setf set (logior set (ash 1 code))))
-    (values set
-            (or negated
-                (plusp (length (cs-ranges charset)))
-                (and utf8 (/= mask 0)))
-            nil)))
+  (loop with set = 0
+        with mask = (cs-class-mask charset)
+        with negated = (cs-negated charset)
+        for code below 128
+        for held = (charset-matches-ascii-p charset code case-fold utf8)
+        when (if negated (not held) held)
+          do (setf set (logior set (ash 1 code)))
+        finally (return (values set
+                                (or negated
+                                    (plusp (length (cs-ranges charset)))
+                                    (and utf8 (/= mask 0)))
+                                nil))))
 
 (defun char-first-set (code case-fold utf8)
   (declare (type fixnum code))

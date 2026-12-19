@@ -751,23 +751,23 @@ can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
     (declare (type u32-vector ops)
              (type simple-vector consts)
              (type fixnum pc))
-    (let ((nops (length ops)))
-      (loop while (< pc nops)
-            for word = (aref ops pc)
-            for op = (re-word-op word)
-            do (cond ((or (= op +re-no-op+) (= op +re-start-memory+)
-                          (= op +re-stop-memory+))
-                      (incf pc (1+ (the fixnum (svref *re-opcode-extras* op)))))
-                     ((= op +re-exactn+)
-                      (let ((lit (the ub8-vector
-                                      (svref consts (re-word-operand word)))))
-                        (return (and (plusp (length lit))
-                                     ;; a letter stands for two bytes
-                                     (not (and case-fold
-                                               (alpha-char-p
-                                                (code-char (aref lit 0)))))
-                                     (aref lit 0)))))
-                     (t (return nil))))))
+    (loop with nops = (length ops)
+          while (< pc nops)
+          for word = (aref ops pc)
+          for op = (re-word-op word)
+          do (cond ((or (= op +re-no-op+) (= op +re-start-memory+)
+                        (= op +re-stop-memory+))
+                    (incf pc (1+ (the fixnum (svref *re-opcode-extras* op)))))
+                   ((= op +re-exactn+)
+                    (let ((lit (the ub8-vector
+                                    (svref consts (re-word-operand word)))))
+                      (return (and (plusp (length lit))
+                                   ;; a letter stands for two bytes
+                                   (not (and case-fold
+                                             (alpha-char-p
+                                              (code-char (aref lit 0)))))
+                                   (aref lit 0)))))
+                   (t (return nil)))))
 
   (defconstant +jit-most-failures+ 2000
     "The number of failures after which the code leaves a match to the
