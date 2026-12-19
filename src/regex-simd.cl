@@ -222,193 +222,238 @@
   `(%nonzero-mask-8 (%lut-nibble-and ,vector ,low ,high ,nibble)))
 
 ;;; Zero-copy SAP search kernels
+;;
+;; DEFINE-SAP-KERNEL writes two functions that look for a place in a range of
+;; memory, one that goes forward and one that goes backward.  The code is made
+;; when the kernel is compiled, by the functions below, each of which returns
+;; the code for one part.  They read the options of the kernel from SPEC, which
+;; is the list of the options and :WIDTH, the bytes of a vector.
+;;
+;; A vector is checked for the places that may hold what is looked for.  The
+;; mask has a bit for each of them.  Going forward the lowest bit is the first
+;; place, and going backward the highest.  If the kernel is :EXACT every bit is
+;; a place, and else each one is tested.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %kernel-first-hit (spec base)
+    "The code that returns the first place of MASK, counted from the place BASE,
+that is a hit.  Else it goes on."
+    (let ((test (getf spec :test)))
+      (if (getf spec :exact)
+          `(when (plusp mask)
+             (return-from kernel (+ ,base (the (mod 64) (ftzcnt mask)))))
+          `(loop while (plusp mask)
+                 do (let* ((bit (the (mod 64) (ftzcnt mask)))
+                           (index (+ ,base bit)))
+                      (declare (type (mod 64) bit)
+                               (type fixnum index))
+                      (when ,test (return-from kernel index))
+                      (setf mask (logand mask (1- mask))))))))
+
+  (defun %kernel-last-hit (spec base)
+    "The code that returns the last place of MASK, counted from the place BASE,
+that is a hit.  Else it goes on."
+    (let ((test (getf spec :test)))
+      (if (getf spec :exact)
+          `(when (plusp mask)
+             (return-from kernel
+               (+ ,base (the (mod 64) (1- (integer-length mask))))))
+          `(loop while (plusp mask)
+                 do (let* ((bit (the (mod 64) (1- (integer-length mask))))
+                           (index (+ ,base bit)))
+                      (declare (type (mod 64) bit)
+                               (type fixnum index))
+                      (when ,test (return-from kernel index))
+                      (setf mask (logandc2 mask
+                                           (ldb (byte 64 0) (ash 1 bit)))))))))
+
+  (defun %kernel-short-first-hit (spec)
+    "The code for MASK of a range shorter than a vector, going forward."
+    (let ((test (getf spec :test)))
+      (if (getf spec :exact)
+          (%kernel-first-hit spec 'i)
+          `(loop while (plusp mask)
+                 do (let ((index (+ i (the (mod 64) (ftzcnt mask)))))
+                      (declare (type fixnum index))
+                      (when ,test (return-from kernel index))
+                      (setf mask
+                            (logand mask (1- mask))))))))
+
+  (defun %kernel-short-last-hit (spec)
+    "The code for MASK of a range shorter than a vector, going backward."
+    (let ((test (getf spec :test)))
+      `(loop while (plusp mask)
+             do (let* ((bit (1- (integer-length mask)))
+                       (index (+ i bit)))
+                  (declare (type (mod 64) bit)
+                           (type fixnum index))
+                  ,(if (getf spec :exact)
+                       `(return-from kernel index)
+                       `(progn
+                          (when ,test
+                            (return-from kernel index))
+                          (setf mask
+                                (logandc2
+                                 mask
+                                 (ldb (byte 64 0)
+                                      (ash 1 bit))))))))))
+
+  (defun %kernel-one-page (spec place)
+    "A test that a vector read at PLACE stays in the page of the place.  A range
+shorter than a vector is still read as one, where that stays in the page, and
+the places outside it are dropped."
+    (let ((width (getf spec :width))
+          (reach (or (getf spec :reach) 0)))
+      (declare (type (integer 0 64) width))
+      `(<= (+ (logand (sb-sys:sap-int (sb-sys:sap+ sap ,place)) 4095)
+              ,reach)
+           ,(- 4096 width))))
+
+  (defun %kernel-forward-vectors (spec)
+    "The code that reads the range in vectors, going forward.  The last one
+overlaps the one before it, if the range is not a whole number of vectors."
+    (let ((mask (getf spec :mask))
+          (width (getf spec :width)))
+      `(progn
+         (loop while (<= (+ i ,width) end)
+               do (let ((mask ,mask))
+                    (declare (type (unsigned-byte 64) mask))
+                    ,(%kernel-first-hit spec 'i))
+                  (incf i ,width))
+         ;; The last vector ends at END and overlaps the one before it, so that
+         ;; nothing is read past END.
+         (when (< i end)
+           (let* ((base-i i)
+                  (tail-i (- end ,width))
+                  (skip (- base-i tail-i))
+                  (mask (let ((i tail-i))
+                          (declare (type fixnum i))
+                          (ash (the (unsigned-byte 64) ,mask) (- skip)))))
+             (declare (type fixnum base-i tail-i skip)
+                      (type (unsigned-byte 64) mask))
+             ,(%kernel-first-hit spec 'base-i))
+           (return-from kernel -1)))))
+
+  (defun %kernel-forward-short (spec)
+    "The code that reads a range shorter than a vector as one, going forward."
+    `(when (and (< start end) ,(%kernel-one-page spec 'start))
+       (let ((mask (logand (the (unsigned-byte 64) ,(getf spec :mask))
+                           (1- (ash 1 (the (mod 64)
+                                           (- end start)))))))
+         (declare (type (unsigned-byte 64) mask))
+         ,(%kernel-short-first-hit spec)
+         (return-from kernel -1))))
+
+  (defun %kernel-backward-vectors (spec)
+    "The code that reads the range in vectors, going backward.  The last one
+may be a part of a vector."
+    (let ((mask (getf spec :mask))
+          (width (getf spec :width)))
+      (declare (type (integer 0 64) width))
+      `(progn
+         (loop while (>= (- limit ,width) start)
+               do (let* ((i (- limit ,width))
+                         (mask ,mask))
+                    (declare (type fixnum i)
+                             (type (unsigned-byte 64) mask))
+                    ,(%kernel-last-hit spec 'i)
+                    (setf limit i)))
+         (when (> limit start)
+           (let* ((keep (- limit start))
+                  (valid (1- (the (unsigned-byte 64) (ash 1 keep))))
+                  (mask (let ((i start))
+                          (declare (type fixnum i))
+                          (logand (the (unsigned-byte 64) ,mask) valid))))
+             (declare (type (integer 1 ,(max 2 width)) keep)
+                      (type (unsigned-byte 64) valid mask))
+             ,(%kernel-last-hit spec 'start))
+           (return-from kernel -1)))))
+
+  (defun %kernel-backward-short (spec)
+    "The code that reads a range shorter than a vector as one, going backward."
+    (let ((width (getf spec :width)))
+      `(when (and (< start end)
+                  ,(%kernel-one-page spec `(- end ,width)))
+         (let* ((i (- end ,width))
+                (mask (logandc2
+                       (the (unsigned-byte 64) ,(getf spec :mask))
+                       (1- (ash 1 (the (mod 64)
+                                       (- start i)))))))
+           (declare (type fixnum i)
+                    (type (unsigned-byte 64) mask))
+           ,(%kernel-short-last-hit spec)
+           (return-from kernel -1)))))
+
+  (defun %kernel-vectors (spec loop-form short-form)
+    "The code for the vectors: LOOP-FORM if the range is as long as one, else
+SHORT-FORM.  Both are in the code that makes the vectors that SPEC says.  There
+is none if the kernel is scalar."
+    (let ((width (getf spec :width)))
+      (declare (type (integer 0 64) width))
+      (flet ((prepared (form)
+               (let ((inner `(let* (,@(getf spec :prepare)) ,form))
+                     (pinned (getf spec :pinned)))
+                 (if pinned
+                     `(sb-sys:with-pinned-objects ,pinned ,inner)
+                     inner))))
+        (if (zerop width)
+            '()
+            `((if (>= (- end start) ,width)
+                  ,(prepared loop-form)
+                  ,(prepared short-form)))))))
+
+  (defun %kernel-forward-body (spec)
+    "The body of the forward function."
+    `((let ((i start))
+        (declare (type fixnum i))
+        ,@(%kernel-vectors spec
+                           (%kernel-forward-vectors spec)
+                           (%kernel-forward-short spec))
+        (loop while (< i end)
+              do (let ((index i))
+                   (when ,(getf spec :test) (return-from kernel index)))
+                 (incf i)))))
+
+  (defun %kernel-backward-body (spec)
+    "The body of the backward function."
+    `((let ((limit end))
+        (declare (type fixnum limit))
+        ,@(%kernel-vectors spec
+                           (%kernel-backward-vectors spec)
+                           (%kernel-backward-short spec))
+        (loop while (> limit start)
+              do (decf limit)
+                 (let ((index limit))
+                   (when ,(getf spec :test) (return-from kernel index)))))))
+
+  (defun %kernel-definition (function-name parameters spec body)
+    "The definition of FUNCTION-NAME, which takes (SAP START END . PARAMETERS)."
+    `(progn
+       (declaim (ftype (function * (values fixnum &optional))
+                       ,function-name))
+       (defun ,function-name (sap start end ,@parameters)
+         (declare (type sb-sys:system-area-pointer sap)
+                  (type fixnum start end)
+                  ,@(getf spec :declarations)
+                  (optimize (speed 3) (safety 0) (debug 0)))
+         (the fixnum
+              (block kernel
+                ,@body
+                -1))))))
 
 (defmacro define-sap-kernel (name parameters &rest options)
   "Define NAME-forward and NAME-backward over (SAP START END . PARAMETERS).
 
 The option :reach is how far past a place the mask reads, less one vector."
   (declare (type symbol name))
-  (let* ((pinned (getf options :pinned))
-         (prepare (getf options :prepare))
-         (mask (getf options :mask))
-         (test (getf options :test))
-         (declarations (getf options :declarations))
-         (exact (getf options :exact))
-         (reach (or (getf options :reach) 0))
-         (width (regex-simd-width 1))
-         (forward (intern (concatenate 'string (string name) "-FORWARD")))
-         (backward (intern (concatenate 'string (string name) "-BACKWARD"))))
-    (declare (type (integer 0 64) width))
-    (flet ((definition (function-name body)
-             `(progn
-                (declaim (ftype (function * (values fixnum &optional))
-                                ,function-name))
-                (defun ,function-name (sap start end ,@parameters)
-                  (declare (type sb-sys:system-area-pointer sap)
-                           (type fixnum start end)
-                           ,@declarations
-                           (optimize (speed 3) (safety 0) (debug 0)))
-                  (the fixnum
-                       (block kernel
-                         ,@body
-                         -1)))))
-           (vectors (loop-form short-form)
-             (flet ((prepared (form)
-                      (let ((inner `(let* (,@prepare) ,form)))
-                        (if pinned
-                            `(sb-sys:with-pinned-objects ,pinned ,inner)
-                            inner))))
-               (if (zerop width)
-                   '()
-                   `((if (>= (- end start) ,width)
-                         ,(prepared loop-form)
-                         ,(prepared short-form))))))
-           ;; A range shorter than a vector is still read as one, where that
-           ;; stays in the page, and the places outside it are dropped.
-           (one-page (place)
-             `(<= (+ (logand (sb-sys:sap-int (sb-sys:sap+ sap ,place)) 4095)
-                     ,reach)
-                  ,(- 4096 width))))
-      `(progn
-         ,(definition
-           forward
-           `((let ((i start))
-               (declare (type fixnum i))
-               ,@(vectors
-                  `(progn
-                     (loop while (<= (+ i ,width) end)
-                           do (let ((mask ,mask))
-                                (declare (type (unsigned-byte 64) mask))
-                                ,(if exact
-                                     `(when (plusp mask)
-                                        (return-from kernel
-                                          (+ i (the (mod 64) (ftzcnt mask)))))
-                                     `(loop while (plusp mask)
-                                            do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                                      (index (+ i bit)))
-                                                 (declare (type (mod 64) bit)
-                                                          (type fixnum index))
-                                                 (when ,test (return-from kernel index))
-                                                 (setf mask (logand mask (1- mask)))))))
-                              (incf i ,width))
-                     ;; Safe overlapping vector tail when span >= width (zero over-read/padding).
-                     (when (< i end)
-                       (let* ((base-i i)
-                              (tail-i (- end ,width))
-                              (skip (- base-i tail-i))
-                              (mask (let ((i tail-i))
-                                      (declare (type fixnum i))
-                                      (ash (the (unsigned-byte 64) ,mask) (- skip)))))
-                         (declare (type fixnum base-i tail-i skip)
-                                  (type (unsigned-byte 64) mask))
-                         ,(if exact
-                              `(when (plusp mask)
-                                 (return-from kernel
-                                   (+ base-i (the (mod 64) (ftzcnt mask)))))
-                              `(loop while (plusp mask)
-                                     do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                               (index (+ base-i bit)))
-                                          (declare (type (mod 64) bit)
-                                                   (type fixnum index))
-                                          (when ,test (return-from kernel index))
-                                          (setf mask (logand mask (1- mask)))))))
-                       (return-from kernel -1)))
-                  `(when (and (< start end) ,(one-page 'start))
-                     (let ((mask (logand (the (unsigned-byte 64) ,mask)
-                                         (1- (ash 1 (the (mod 64)
-                                                         (- end start)))))))
-                       (declare (type (unsigned-byte 64) mask))
-                       ,(if exact
-                            `(when (plusp mask)
-                               (return-from kernel
-                                 (+ i (the (mod 64) (ftzcnt mask)))))
-                            `(loop while (plusp mask)
-                                   do (let ((index (+ i (the (mod 64)
-                                                             (ftzcnt mask)))))
-                                        (declare (type fixnum index))
-                                        (when ,test (return-from kernel index))
-                                        (setf mask
-                                              (logand mask (1- mask))))))
-                       (return-from kernel -1))))
-               (loop while (< i end)
-                     do (let ((index i))
-                          (when ,test (return-from kernel index)))
-                        (incf i)))))
-         ,(definition
-           backward
-           `((let ((limit end))
-               (declare (type fixnum limit))
-               ,@(vectors
-                  `(progn
-                     (loop while (>= (- limit ,width) start)
-                           do (let* ((i (- limit ,width))
-                                     (mask ,mask))
-                                (declare (type fixnum i)
-                                         (type (unsigned-byte 64) mask))
-                                ,(if exact
-                                     `(when (plusp mask)
-                                        (return-from kernel
-                                          (+ i (the (mod 64) (1- (integer-length mask))))))
-                                     `(loop while (plusp mask)
-                                            do (let* ((bit (the (mod 64) (1- (integer-length mask))))
-                                                      (index (+ i bit)))
-                                                 (declare (type (mod 64) bit)
-                                                          (type fixnum index))
-                                                 (when ,test (return-from kernel index))
-                                                 (setf mask (logandc2 mask
-                                                                      (ldb (byte 64 0)
-                                                                           (ash 1 bit)))))))
-                                (setf limit i)))
-                     (when (> limit start)
-                       (let* ((keep (- limit start))
-                              (valid (1- (the (unsigned-byte 64) (ash 1 keep))))
-                              (mask (let ((i start))
-                                      (declare (type fixnum i))
-                                      (logand (the (unsigned-byte 64) ,mask) valid))))
-                         (declare (type (integer 1 ,(max 2 width)) keep)
-                                  (type (unsigned-byte 64) valid mask))
-                         ,(if exact
-                              `(when (plusp mask)
-                                 (return-from kernel
-                                   (+ start (the (mod 64) (1- (integer-length mask))))))
-                              `(loop while (plusp mask)
-                                     do (let* ((bit (the (mod 64) (1- (integer-length mask))))
-                                               (index (+ start bit)))
-                                          (declare (type (mod 64) bit)
-                                                   (type fixnum index))
-                                          (when ,test (return-from kernel index))
-                                          (setf mask (logandc2 mask
-                                                               (ldb (byte 64 0)
-                                                                    (ash 1 bit))))))))
-                       (return-from kernel -1)))
-                  `(when (and (< start end) ,(one-page `(- end ,width)))
-                     (let* ((i (- end ,width))
-                            (mask (logandc2
-                                   (the (unsigned-byte 64) ,mask)
-                                   (1- (ash 1 (the (mod 64)
-                                                   (- start i)))))))
-                       (declare (type fixnum i)
-                                (type (unsigned-byte 64) mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (1- (integer-length mask)))
-                                       (index (+ i bit)))
-                                  (declare (type (mod 64) bit)
-                                           (type fixnum index))
-                                  ,(if exact
-                                       `(return-from kernel index)
-                                       `(progn
-                                          (when ,test
-                                            (return-from kernel index))
-                                          (setf mask
-                                                (logandc2
-                                                 mask
-                                                 (ldb (byte 64 0)
-                                                      (ash 1 bit))))))))
-                       (return-from kernel -1))))
-               (loop while (> limit start)
-                     do (decf limit)
-                        (let ((index limit))
-                          (when ,test (return-from kernel index)))))))))))
+  (let ((spec (list* :width (regex-simd-width 1) options)))
+    `(progn
+       ,(%kernel-definition
+         (intern (concatenate 'string (string name) "-FORWARD"))
+         parameters spec (%kernel-forward-body spec))
+       ,(%kernel-definition
+         (intern (concatenate 'string (string name) "-BACKWARD"))
+         parameters spec (%kernel-backward-body spec)))))
 
 (define-sap-kernel simd-find-u8-sap (byte)
   :exact t
