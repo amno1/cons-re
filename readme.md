@@ -11,15 +11,15 @@ was happy with the result.
 
 - BRE and ERE, in GNU syntax or strict POSIX (`:posix`), with the longest
   match on request (`:longest`), case folding, back-references and groups.
-- Matches bytes in memory, through a system-area-pointer or an octet vector,
+- Matching is done in memory, through a system-area-pointer or an octet vector,
   so a file can be mapped and searched without being copied.
 - UTF-8 aware, with the POSIX character classes taken from glibc's C.UTF-8.
 - Several engines behind one interface: a matcher in Lisp, an NFA, a DFA that
   can tell which lines may match, and a JIT that makes machine code from the
   regexp.
 - Prefilters that look for the rarest bytes or a required string first, with
-  AVX2 and AVX-512 where the CPU has them, and a set matcher (Teddy) for many
-  strings at once.
+  AVX2 and AVX-512 when available, and a set matcher (Teddy) for many strings at
+  once.
 
 ## Requirements
 
@@ -40,8 +40,8 @@ Clone this directory and `character-classes` where ASDF can find them, and:
 ## Using it
 
 cons-re is a library: it finds a regular expression in bytes. If you want a
-command, `cons-grep` and `cons-sed` are a `grep` and a `sed` built on it. The
-rest of this section is for Lisp programs.
+command, `cons-grep` and `cons-sed` are clones of GNU `grep` and GNU `sed` built
+on it. The rest of this section is for Lisp programs.
 
 ### Compile, then search
 
@@ -57,11 +57,11 @@ rest of this section is for Lisp programs.
 
 `search-ub8` returns where the first match begins, or `nil`. The registers
 come in pairs, the start and end of the match, then those of each group in
-turn. A group that took no part in the match has -1 in both.
+turn. Unmatched group in the match has -1 in both registers.
 
-Everything is a byte offset into the octets, not a character index. The
-text is UTF-8 unless you pass `:utf8 nil`, and then a character is a byte.
-To search a string, turn it into octets first.
+Everything is a byte offset into the octets, not a character index. The text is
+UTF-8 unless you pass `:utf8 nil`. In that case, a character is a byte.  To
+search a string, turn it into octets first.
 
 The arguments after the regexp and the text are `start limit beg end stop
 registers`:
@@ -72,8 +72,9 @@ registers`:
 - `beg` and `end` are where the text begins and ends, for `^`, `$` and
   `\b`. `stop` is where a match may reach, and may be less than `end`. Text
   from `stop` to `end` is only looked at for `\b`, `\<` and `\>`, as in Emacs.
-- `match-in-ub8` is the same without the search: it asks whether there is a
-  match at `start`, and returns where it ends, or -1.
+- `match-in-ub8` does not search.  It tries to match only at `start`, and
+  returns where the match ends, or -1 if there is none there.  For example,
+  `ab` matches in `xab` at 1 but not at 0.
 - `search-sap` and `match-in-sap` take a system-area-pointer in place of the
   octets, so a mapped file is searched where it is. The memory must stay put
   while they run.
