@@ -697,10 +697,10 @@ ends, or -1 if it does not match."
                 (replace best-registers registers :end1 register-count)))
             ;; The match reached the end of the regexp.  Return where it ends,
             ;; or nil if the matcher is to go on looking.  Normally the first
-            ;; match found is the one.  For POSIX the longest is, so a match
-            ;; is kept and the other choices are tried, unless it reaches
-            ;; STOP, as no match is longer.  When no choice is left the
-            ;; longest of the kept ones is returned.
+            ;; match found is the one.  For POSIX it is the longest, so a match
+            ;; is kept and the other choices are tried, unless it reaches STOP,
+            ;; which signals no match is longer.  When no choice is left the
+            ;; longest of the kept matches is returned.
             (match-end-here ()
               (cond ((or (not posix) (= pos stop))
                      (finish pos))
