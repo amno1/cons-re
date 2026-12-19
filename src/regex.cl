@@ -392,8 +392,7 @@ before it is stored, so threads asking at once only repeat the work.")
 (defun cache-push-front (cache entry index)
   (declare (type simple-vector cache)
            (type fixnum index))
-  (loop for k of-type fixnum from index above 0
-        do (setf (svref cache k) (svref cache (1- k))))
+  (replace cache cache :start1 1 :end1 (1+ index) :start2 0)
   (setf (svref cache 0) entry))
 
 (defun same-pattern-p (a b)
