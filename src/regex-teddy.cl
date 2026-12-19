@@ -27,8 +27,8 @@
   "Number of strings Fat Teddy takes.")
 
 (defconstant +fat-teddy-long+ 100
-  "The fewest strings of three bytes or more that the automaton reads faster
-than Fat Teddy does.")
+  "Number of strings, none shorter than three bytes, from which the automaton
+is faster than Fat Teddy.")
 
 (defstruct (fat-teddy (:conc-name fat-) (:constructor %make-fat)
                       (:copier nil) (:predicate nil))
