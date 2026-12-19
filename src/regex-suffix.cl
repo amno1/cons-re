@@ -41,10 +41,10 @@
   (idle 0 :type fixnum))
 
 (defconstant +suffix-sample+ 256
-  "The lines a check looks at to tell whether it rules out any.")
+  "Number of lines the check tries, to see if it rules out any.")
 
 (defconstant +suffix-rest+ 4096
-  "The lines a check lets through, once it ruled out none of a sample.")
+  "Number of lines the check lets through unread, if it ruled out none.")
 
 (defun %suffix-codes (ast)
   "The characters every match of AST ends with, or nil."
