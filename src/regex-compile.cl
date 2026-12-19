@@ -454,7 +454,6 @@
            (type fixnum code))
   (cond ((body-char body) (/= code (body-char body)))
         ((body-set body) (eq (charset-member (body-set body) code) :no))
-        ((eql (body-op body) +re-anychar+) (= code 10))
         (t nil)))
 
 (declaim (inline excludes-charset-p))
@@ -474,7 +473,7 @@
          (syntax-body-p body +re-syntaxspec+ +sword+))
         (t nil)))
 
-(defun excludes-insn-p (body insn consts &optional multiline)
+(defun excludes-insn-p (body insn consts &optional multiline (delim 10))
   (declare (type loop-body body)
            (type insn insn)
            (type adjustable-vector consts))
@@ -491,7 +490,7 @@
           ((eql op +re-notsyntaxspec+) (syntax-body-p body +re-syntaxspec+ a))
           ((eql op +re-endline+)
            (if multiline
-               (constrain body (excludes-char-p body 10))
+               (constrain body (excludes-char-p body delim))
                t))
           ((eql op +re-endbuf+) t)
           ((or (eql op +re-wordbeg+) (eql op +re-wordend+))
@@ -499,14 +498,15 @@
           ((condition-op-p op) (constrain body nil))
           (t nil))))
 
-(defun mutually-exclusive-p (insns body-index exit-pos consts &optional multiline)
+(defun mutually-exclusive-p (insns body-index exit-pos consts
+                             &optional multiline (delim 10))
   (declare (type simple-vector insns)
            (type adjustable-vector consts)
            (type fixnum body-index exit-pos))
   (let ((body (describe-loop-body (aref insns body-index) consts)))
     (forall-firstchar insns exit-pos
                       (lambda (index)
-                        (excludes-insn-p body (aref insns index) consts multiline)))))
+                        (excludes-insn-p body (aref insns index) consts multiline delim)))))
 
 ;;; Code emission
 
@@ -682,13 +682,14 @@
 
 ;;; Smart loop resolution
 
-(defun decide-smart-loop (insns index consts &optional multiline)
+(defun decide-smart-loop (insns index consts &optional multiline (delim 10))
   (declare (type simple-vector insns)
            (type fixnum index)
            (type adjustable-vector consts))
   (let ((insn (aref insns index)))
     (setf (insn-op insn)
-          (if (mutually-exclusive-p insns (1+ index) (insn-target-pos insn) consts multiline)
+          (if (mutually-exclusive-p insns (1+ index) (insn-target-pos insn) consts
+                                multiline delim)
               :ofks
               +re-on-failure-jump+))))
 
@@ -722,17 +723,18 @@
             (insn-op body) :deleted
             (insn-op jump) :deleted))))
 
-(defun resolve-smart-loops (insns consts smart case-fold utf8 &optional multiline)
+(defun resolve-smart-loops (insns consts smart case-fold utf8
+                             &optional multiline (delim 10))
   (declare (type simple-vector insns)
            (type adjustable-vector consts)
            (type list smart))
   (dolist (index smart)
-    (decide-smart-loop insns index consts multiline))
+    (decide-smart-loop insns index consts multiline delim))
   (dolist (index smart)
     (when (eq (op-at insns index) :ofks)
       (make-skip-loop insns index consts case-fold utf8))))
 
-(defun generate-code (ast case-fold utf8 &optional multiline)
+(defun generate-code (ast case-fold utf8 &optional multiline (delim 10))
   (let ((builder (make-code-builder case-fold utf8)))
     (emit-node builder ast)
     (emit builder +re-succeed+)
@@ -742,7 +744,8 @@
                            (builder-smart builder)
                            case-fold
                            utf8
-                           multiline)
+                           multiline
+                           delim)
       (values insns
               (builder-consts builder)
               (builder-counters builder)))))
@@ -877,7 +880,7 @@ longest match; LONGEST asks for the longest match alone."
         (parse-regexp codes :dialect dialect :case-fold case-fold
                             :posix posix :utf8 utf8)
       (multiple-value-bind (insns consts counters)
-          (generate-code ast case-fold utf8 multiline)
+          (generate-code ast case-fold utf8 multiline line-delim)
         (declare (type adjustable-vector consts))
         (let ((regexp (make-compiled-regexp
                        :pattern pat-str
