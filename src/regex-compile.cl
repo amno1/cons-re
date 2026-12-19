@@ -243,7 +243,7 @@
           (let ((cnt (logcount set)))
             (cond
               ((= cnt 1)
-n               (let ((b (1- (integer-length set))))
+               (let ((b (1- (integer-length set))))
                  (setf (cs-skip-kind charset) :byte
                        (cs-skip-byte charset) b)))
               ((> cnt 1)
