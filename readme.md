@@ -2,7 +2,7 @@
 
 A regular expression engine for Common Lisp (SBCL) implementing POSIX Basic and Extended Regular Expressions (BRE and ERE) with GNU extensions. It was written to power `cons-grep` and `cons-sed`, and depends only on `sb-simd` and `character-classes`.
 
-This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand until it met the author's standards.
+This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand and process repeated, until it met the author's standards. It started it's life as part of conslib, but it has been refactored out as a standalone library so it can be used without using conslib.
 
 ## Overview
 
