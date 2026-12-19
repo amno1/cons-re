@@ -24,7 +24,8 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (defconstant +fat-teddy-max+ 128
-  "The most strings the sixteen buckets are used for.")
+  "The most strings that Fat Teddy, which has sixteen buckets, takes.  With
+more, another scanner is used.")
 
 (defconstant +fat-teddy-long+ 100
   "The fewest strings of three bytes or more that the automaton reads faster
@@ -71,8 +72,10 @@ than Fat Teddy does.")
             (coerce (the list (svref by-first byte)) 'simple-vector)))))
 
 (defun make-fat-teddy (literals case-fold)
-  "A scanner for LITERALS, or nil if there are too many, or one is too short,
-or the automaton is faster for them."
+  "A scanner for LITERALS.
+
+Return nil if there are too many, or one is too short, or the automaton is
+faster for them."
   (declare (type list literals))
   (let ((count (length literals))
         (width (the fixnum (regex-simd-width 1)))
@@ -219,13 +222,11 @@ a vector and the bytes read past it, where a string of FAT is, or END."
        ;; AT is where the vector begins, and MASK has a bit for each of its
        ;; places that may start a string.  The places before SKIP were looked
        ;; at by the vector before, and NEXT is the first one after this vector.
-       (let ((at ,start)
-             (skip ,start)
-             (next ,start)
-             (mask 0))
-         (declare (type fixnum at skip next)
-                  (type (unsigned-byte 64) mask))
-         (loop
+       (loop
+         with at of-type fixnum = ,start
+         with skip of-type fixnum = ,start
+         with next of-type fixnum = ,start
+         with mask of-type (unsigned-byte 64) = 0 do
            (cond ((plusp mask)
                   ;; try the lowest place of the mask, then leave it out
                   (let ((place (+ at (the (mod 64) (ftzcnt mask)))))
@@ -240,7 +241,7 @@ a vector and the bytes read past it, where a string of FAT is, or END."
                   (setf skip next
                         at (min next (- ,end ,reach))
                         next (+ at ,width)
-                        mask (%fat-mask ,sap at nibble ,names)))))))))
+                        mask (%fat-mask ,sap at nibble ,names))))))))
 
 (defun %fat-scan (fat sap start end)
   "Where the first string of FAT in SAP[START..END) begins, or END; nil if
