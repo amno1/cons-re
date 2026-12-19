@@ -802,10 +802,82 @@ case."
       (when (and cs (not (cs-negated cs)) (%ascii-only-charset-p cs utf8))
         cs)))
 
+  (defun %jit-skip-ops (ops pc nops stop-memory-p)
+    "Return the index of the first instruction at or after PC that does
+something.  The ones that do nothing here are NO-OP and START-MEMORY, and
+STOP-MEMORY if STOP-MEMORY-P."
+    (declare (type u32-vector ops)
+             (type fixnum pc nops))
+    (loop while (and (< pc nops)
+                     (let ((op (re-word-op (aref ops pc))))
+                       (or (= op +re-no-op+)
+                           (= op +re-start-memory+)
+                           (and stop-memory-p (= op +re-stop-memory+)))))
+          do (incf pc)
+          finally (return pc)))
+
+  (defun %jit-leading-set (ops pc consts utf8)
+    "Return the ASCII set of a run at PC, which is an instruction that takes
+one character of a set, and one after it that takes any number of the same
+set.  Else return nil."
+    (declare (type u32-vector ops)
+             (type simple-vector consts)
+             (type fixnum pc))
+    (let* ((w0 (aref ops pc))
+           (w1 (aref ops (1+ pc)))
+           (op0 (re-word-op w0))
+           (a0 (re-word-operand w0))
+           (op1 (re-word-op w1))
+           (a1 (re-word-operand w1))
+           (cs (%jit-pos-ascii-cs op0 a0 consts utf8)))
+      (and cs
+           (or (and (= op0 +re-charset+) (= op1 +re-skip-charset+)
+                    (%charset-equivalent-p
+                     cs (the re-charset (svref consts a1))))
+               (and (= op0 +re-syntaxspec+) (= op1 +re-skip-syntax+) (= a0 a1))
+               (and (= op0 +re-notsyntaxspec+) (= op1 +re-skip-notsyntax+)
+                    (= a0 a1)))
+           cs)))
+
+  (defun %jit-starts-outside-p (ops pc consts utf8 bits case-fold)
+    "True if the instruction at PC can only begin with a byte that is not in
+BITS, which is a set of ASCII bytes.  It may be a string, or a set."
+    (declare (type u32-vector ops)
+             (type simple-vector consts)
+             (type fixnum pc))
+    ;; The sets are 128-bit integers: their arithmetic is out of line.
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let* ((word (aref ops pc))
+           (op (re-word-op word))
+           (a (re-word-operand word)))
+      (if (= op +re-exactn+)
+          (let ((lit (the ub8-vector (svref consts a))))
+            (and (plusp (length lit))
+                 (or (>= (aref lit 0) 128)
+                     (not (logbitp (aref lit 0) bits)))))
+          (let ((cs (%jit-pos-ascii-cs op a consts utf8)))
+            (and cs
+                 (zerop (logand bits (%fold-ascii-bits (cs-bits cs)
+                                                       case-fold))))))))
+
+  (defun %jit-beg-unused-p (ops pc nops)
+    "True if no instruction from PC on looks at BEG, which the code gives up
+for the position where the run ended."
+    (declare (type u32-vector ops)
+             (type fixnum pc nops))
+    (loop for k from pc below nops
+          for op = (re-word-op (aref ops k))
+          never (or (= op +re-begline+) (= op +re-begbuf+)
+                    (= op +re-wordbound+) (= op +re-notwordbound+)
+                    (= op +re-wordbeg+) (= op +re-wordend+))
+          ;; go on to the next instruction, past its operands
+          do (incf k (svref *re-opcode-extras* op))))
+
   (defun %jit-fail-skip-pc (ops consts nops utf8 case-fold)
     "Return the index of the skip instruction of a leading run, if the regexp
 starts with a run such as [a-z]+ and what follows does not start with a byte
 of the run.
+
 Then a failure after the run means that no match begins anywhere in the run,
 or at the byte that ended it, so the code returns -(p + 3), for p where the
 run ended.  The caller goes on at p + 1.  Else return nil."
@@ -814,69 +886,17 @@ run ended.  The caller goes on at p + 1.  Else return nil."
              (type fixnum nops))
     ;; The sets are 128-bit integers: their arithmetic is out of line.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let ((pc 0))
-      (loop while (and (< pc nops)
-                       (let ((op (re-word-op (aref ops pc))))
-                         (or (= op +re-no-op+) (= op +re-start-memory+))))
-            do (incf pc))
+    (let ((pc (%jit-skip-ops ops 0 nops nil)))
       (when (< (+ pc 2) nops)
-        (let* ((w0 (aref ops pc))
-               (w1 (aref ops (1+ pc)))
-               (op0 (re-word-op w0))
-               (a0 (re-word-operand w0))
-               (op1 (re-word-op w1))
-               (a1 (re-word-operand w1))
-               (cs0 (%jit-pos-ascii-cs op0 a0 consts utf8))
-               (same-loop
-                 (and cs0
-                      (or (and (= op0 +re-charset+) (= op1 +re-skip-charset+)
-                               (%charset-equivalent-p cs0 (the re-charset (svref consts a1))))
-                          (and (= op0 +re-syntaxspec+) (= op1 +re-skip-syntax+) (= a0 a1))
-                          (and (= op0 +re-notsyntaxspec+) (= op1 +re-skip-notsyntax+) (= a0 a1))))))
-          (when same-loop
-            (let* ((skip-pc (1+ pc))
-                   (cs0-bits (%fold-ascii-bits (cs-bits cs0)
-                                               case-fold))
-                   (after (1+ skip-pc)))
-              (loop while (and (< after nops)
-                               (let ((op (re-word-op (aref ops after))))
-                                 (or (= op +re-no-op+)
-                                     (= op +re-start-memory+)
-                                     (= op +re-stop-memory+))))
-                    do (incf after))
-              (when (< after nops)
-                (let* ((wa (aref ops after))
-                       (opa (re-word-op wa))
-                       (aa (re-word-operand wa))
-                       (disjoint
-                         (cond
-                           ((= opa +re-exactn+)
-                            (let ((lit (the ub8-vector (svref consts aa))))
-                              (and (plusp (length lit))
-                                   (let ((b0 (aref lit 0)))
-                                     (or (>= b0 128)
-                                         (not (logbitp b0 cs0-bits)))))))
-                           (t
-                            (let ((csa (%jit-pos-ascii-cs opa aa consts utf8)))
-                              (and csa
-                                   (zerop (logand cs0-bits
-                                                  (%fold-ascii-bits
-                                                   (cs-bits csa)
-                                                   case-fold)))))))))
-                  (when (and disjoint
-                             ;; The code uses rdx for p from there on, so
-                             ;; nothing that comes after can look at BEG.
-                             (loop for k from after below nops
-                                   for step = (1+ (the fixnum (svref *re-opcode-extras*
-                                                                     (re-word-op (aref ops k)))))
-                                   for opk = (re-word-op (aref ops k))
-                                   never (or (= opk +re-begline+) (= opk +re-begbuf+)
-                                          (= opk +re-wordbound+)
-                                          (= opk +re-notwordbound+)
-                                          (= opk +re-wordbeg+)
-                                          (= opk +re-wordend+))
-                                   do (incf k (1- step))))
-                    skip-pc)))))))))
+        (let ((cs (%jit-leading-set ops pc consts utf8)))
+          (when cs
+            (let ((after (%jit-skip-ops ops (+ pc 2) nops t)))
+              (when (and (< after nops)
+                         (%jit-starts-outside-p
+                          ops after consts utf8
+                          (%fold-ascii-bits (cs-bits cs) case-fold) case-fold)
+                         (%jit-beg-unused-p ops after nops))
+                (1+ pc))))))))
 
   (defun %jit-needed-byte (ops consts pc case-fold)
     "Return the byte that the code at PC has to read first, or nil if it may
