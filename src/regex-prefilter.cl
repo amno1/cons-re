@@ -941,6 +941,7 @@ ones that end a run of \\w, \\s and the like."
   (cs-hi 0 :type (unsigned-byte 64))
   (min-prefix 0 :type fixnum)
   (delim 10 :type (unsigned-byte 8)))
+
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
 
 (defun %extract-eol-prefix-bits (node case-fold utf8 delim)
