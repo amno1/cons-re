@@ -1,10 +1,11 @@
 # cons-re
 
 A regexp engine for Common Lisp (SBCL) that matches POSIX basic and extended
-regular expressions, with the GNU extensions. It was written for the grep and sed that go with
-consutils, and has no dependency on them. This is done with heavy help by LLM,
-however the code is human reviewed, edited, transformed and again inputed into
-LLMs, reviewed again, until the human author was happy with the result.
+regular expressions, with the GNU extensions.  It was written for `cons-grep`
+and `cons-sed`, and needs only `sb-simd` and `character-classes`.  It is
+written with heavy help by LLM, however the code is human reviewed, edited,
+transformed and again inputed into LLMs, reviewed again, until the human author
+was happy with the result.
 
 ## Features
 
@@ -36,24 +37,87 @@ Clone this directory and `character-classes` where ASDF can find them, and:
 (asdf:load-system :cons-re)
 ```
 
-## Example
+## Using it
+
+cons-re is a library: it finds a regular expression in bytes. If you want a
+command, `cons-grep` and `cons-sed` are a `grep` and a `sed` built on it. The
+rest of this section is for Lisp programs.
+
+### Compile, then search
 
 ```lisp
-(let* ((re (cons-re:compile-regexp "(b+)c" :dialect :ere))
-       (registers (cons-re:make-regexp-registers re))
-       (text (sb-ext:string-to-octets "aabbbcc"))
-       (end (length text)))
-  ;; where the first match begins, and the registers: the match start and end,
-  ;; then the start and end of the first group
-  (values (cons-re:search-ub8 re text 0 end 0 end end registers)
-          registers))
-;; => 2, #(2 6 2 5)
+(defparameter *re* (cons-re:compile-regexp "(b+)c" :dialect :ere))
+(defparameter *registers* (cons-re:make-regexp-registers *re*))
+(defparameter *text* (sb-ext:string-to-octets "aabbbcc"))
+
+(let ((end (length *text*)))
+  (cons-re:search-ub8 *re* *text* 0 end 0 end end *registers*))
+;; => 2, and *registers* is #(2 6 2 5)
 ```
 
-`compile-regexp` takes a pattern (a string or octets) and the keywords
-`:dialect` (`:bre` or `:ere`), `:case-fold`, `:posix`, `:utf8`, `:longest`,
-`:line-delim` and `:multiline`. `search-sap` and `search-ub8` find the first
-match from a position, and `match-in-sap` and `match-in-ub8` match at one.
+`search-ub8` returns where the first match begins, or `nil`. The registers
+come in pairs, the start and end of the match, then those of each group in
+turn. A group that took no part in the match has -1 in both.
+
+Everything is a byte offset into the octets, not a character index. The
+text is UTF-8 unless you pass `:utf8 nil`, and then a character is a byte.
+To search a string, turn it into octets first.
+
+The arguments after the regexp and the text are `start limit beg end stop
+registers`:
+
+- `start` and `limit` are the first and last place to try a match from. The
+  search goes forward when `start <= limit`, and backward, to the last match
+  start there is, when `start > limit`.
+- `beg` and `end` are where the text begins and ends, for `^`, `$` and
+  `\b`. `stop` is where a match may reach, and may be less than `end`. Text
+  from `stop` to `end` is only looked at for `\b`, `\<` and `\>`, as in Emacs.
+- `match-in-ub8` is the same without the search: it asks whether there is a
+  match at `start`, and returns where it ends, or -1.
+- `search-sap` and `match-in-sap` take a system-area-pointer in place of the
+  octets, so a mapped file is searched where it is. The memory must stay put
+  while they run.
+
+### The keywords of `compile-regexp`
+
+- `:dialect` is `:bre` (the default) or `:ere`.
+- `:case-fold` ignores case, as `grep -i` does, also for the letters beyond
+  ASCII.
+- `:posix` turns the GNU extras (`\w`, `\b`, `\+` and the like) off and takes
+  the longest match; `:longest` takes the longest match and keeps the rest.
+- `:line-delim` is the byte that ends a line, newline by default, for `^` and
+  `$` and for the line scanners. `:multiline` lets `^` and `$` match at every
+  line, not only at the ends of the text.
+- `:utf8` is true by default.
+
+A pattern that cannot be compiled signals `cons-re:invalid-regexp`, with a
+message like that of GNU, for example `Unmatched ( or \(`.  Note that `.`
+matches a newline.
+
+`cached-compile-regexp` takes the same arguments and keeps the last 32
+regexps, for a program that compiles the same pattern again and again. It is
+safe to call from several threads.  A register vector is for one search at a
+time, so a thread should make its own.
+
+### Many lines, many strings
+
+For whole files the library has more than a search:
+
+- `make-line-dfa` and `dfa-search` find the first line that may match, quickly,
+  in a buffer of lines. `make-line-counter` counts the matching lines.
+- `make-string-set` and `string-set-next` find any of many fixed strings at
+  once.
+
+They are what `cons-grep` is made of; its source shows how they fit
+together.
+
+### Switches
+
+- `CONS_RE_NO_JIT=1` turns the machine code off, and `CONS_RE_NO_SIMD=1` the
+  AVX2 and AVX-512 code. Both are for finding out whether a wrong answer comes
+  from them, and for slow or odd CPUs.
+- The `*regex-jit-enabled*` and `*regex-simd-backend*` variables do the same
+  from Lisp.
 
 ## Tests
 
