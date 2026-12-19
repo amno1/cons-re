@@ -730,65 +730,68 @@ stack, which is when rsp is not below rbx."
       (xb-u32 xb (logior (ash cnum 2) 2))
       (setf (gethash skip labels) (xb-pos xb))))
 
+  (defun %jit-instruction-length (ops pc)
+    "Return the number of words of the instruction at PC of OPS."
+    (declare (type u32-vector ops)
+             (type fixnum pc))
+    (1+ (the fixnum (svref *re-opcode-extras* (re-word-op (aref ops pc))))))
+
+  (defun %jit-op-support (op a consts case-fold)
+    "Return how the instruction OP, with operand A, gets code.  It is :PLAIN if
+the code does not need to go back, :BACKTRACK if it does, and nil if there is
+no code for it.  A string ignoring case has to be lower case ASCII, and a
+back-reference cannot ignore case."
+    (declare (type fixnum op a)
+             (type simple-vector consts))
+    (cond ((or (= op +re-no-op+) (= op +re-succeed+)
+               (= op +re-anychar+) (= op +re-skip-anychar+)
+               (= op +re-begline+) (= op +re-endline+)
+               (= op +re-begbuf+) (= op +re-endbuf+)
+               (= op +re-jump+)
+               (= op +re-syntaxspec+) (= op +re-notsyntaxspec+)
+               (= op +re-skip-syntax+) (= op +re-skip-notsyntax+)
+               (= op +re-charset+) (= op +re-skip-charset+)
+               (= op +re-wordbound+) (= op +re-notwordbound+)
+               (= op +re-wordbeg+) (= op +re-wordend+))
+           :plain)
+          ((or (= op +re-start-memory+) (= op +re-stop-memory+))
+           (and (<= 1 a +re-max-regnum+) :plain))
+          ((= op +re-exactn+)
+           (and (or (not case-fold)
+                    (every (lambda (b) (and (< b 128) (not (<= 65 b 90))))
+                           (the ub8-vector (svref consts a))))
+                :plain))
+          ((or (= op +re-on-failure-jump+)
+               (= op +re-counter-reset+) (= op +re-counter-loop+)
+               (= op +re-counter-next+))
+           :backtrack)
+          ;; A later start may match where an earlier one failed, as with
+          ;; choices.
+          ((= op +re-duplicate+)
+           (and (not case-fold) (<= 1 a +re-max-regnum+) :backtrack))))
+
   (defun %jit-analyze-ops (regexp)
     "Return whether REGEXP can get machine code, and whether the code has to
-backtrack.  Every instruction has to be one that we can emit.  A string
-ignoring case has to be lower case ASCII, and a back-reference cannot ignore
-case."
-    (when (or (not (%regex-jit-enabled-p))
-              (re-posix regexp))
-      (return-from %jit-analyze-ops (values nil nil)))
-    (let ((ops (re-ops regexp))
-          (consts (re-consts regexp))
-          (case-fold (re-case-fold regexp))
-          (nops (length (re-ops regexp)))
-          (has-bt nil)
-          (pc 0))
-      (when (zerop nops)
-        (return-from %jit-analyze-ops (values nil nil)))
-      (loop while (< pc nops)
-            for word = (aref ops pc)
-            for op = (re-word-op word)
-            for a = (re-word-operand word)
-            do (let ((ok
-                       (cond
-                         ((or (= op +re-no-op+) (= op +re-succeed+)
-                              (= op +re-anychar+) (= op +re-skip-anychar+)
-                              (= op +re-begline+) (= op +re-endline+)
-                              (= op +re-begbuf+) (= op +re-endbuf+)
-                              (= op +re-jump+))
-                          t)
-                         ((or (= op +re-start-memory+) (= op +re-stop-memory+))
-                          (<= 1 a +re-max-regnum+))
-                         ((= op +re-on-failure-jump+)
-                          (setf has-bt t)
-                          t)
-                         ((or (= op +re-counter-reset+)
-                              (= op +re-counter-loop+)
-                              (= op +re-counter-next+))
-                          (setf has-bt t)
-                          t)
-                         ((= op +re-exactn+)
-                          (let ((lit (the ub8-vector (svref consts a))))
-                            (or (not case-fold)
-                                (every (lambda (b) (and (< b 128) (not (<= 65 b 90)))) lit))))
-                         ((or (= op +re-syntaxspec+) (= op +re-notsyntaxspec+)
-                              (= op +re-skip-syntax+) (= op +re-skip-notsyntax+)
-                              (= op +re-charset+) (= op +re-skip-charset+))
-                          t)
-                         ((or (= op +re-wordbound+) (= op +re-notwordbound+)
-                              (= op +re-wordbeg+) (= op +re-wordend+))
-                          t)
-                         ((= op +re-duplicate+)
-                          ;; A later start may match where an earlier one
-                          ;; failed, as with choices.
-                          (setf has-bt t)
-                          (and (not case-fold) (<= 1 a +re-max-regnum+)))
-                         (t nil))))
-                 (unless ok
-                   (return-from %jit-analyze-ops (values nil nil))))
-               (incf pc (1+ (the fixnum (svref *re-opcode-extras* op)))))
-      (values t has-bt)))
+backtrack.  Every instruction has to be one that we can emit."
+    (let ((ops (re-ops regexp)))
+      (if (or (not (%regex-jit-enabled-p))
+              (re-posix regexp)
+              (zerop (length ops)))
+          (values nil nil)
+          (loop with consts = (re-consts regexp)
+                with case-fold = (re-case-fold regexp)
+                with has-bt = nil
+                for pc = 0 then (+ pc (%jit-instruction-length ops pc))
+                while (< pc (length ops))
+                do (let* ((word (aref ops pc))
+                          (support (%jit-op-support (re-word-op word)
+                                                    (re-word-operand word)
+                                                    consts case-fold)))
+                     (cond ((not support)
+                            (return (values nil nil)))
+                           ((eq support :backtrack)
+                            (setf has-bt t))))
+                finally (return (values t has-bt))))))
 
   (defun %jit-syntax-cs (class negated)
     (declare (type fixnum class))
@@ -959,12 +962,6 @@ which does not try a choice twice.")
     (skip-pc nil)
     ;; where a failure jumps to
     (fail :fail))
-
-  (defun %jit-instruction-length (ops pc)
-    "Return the number of words of the instruction at PC of OPS."
-    (declare (type u32-vector ops)
-             (type fixnum pc))
-    (1+ (the fixnum (svref *re-opcode-extras* (re-word-op (aref ops pc))))))
 
   (defun %jit-backref-p (ops)
     "True if one of the instructions OPS is a back-reference."
