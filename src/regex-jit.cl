@@ -994,7 +994,9 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                       (when (>= maximum 0)
                         (xb-bytes* xb #x49 #x81 #xfb) (xb-u32 xb maximum)
                         (xb-jcc32 xb #x8d exit-pc))
-                      ;; Loop detection: scan choice frames for (pos == rsi, target == exit_rip).
+                      ;; Loop detection: scan the choice frames at this position for
+                      ;; (target == exit_rip).  Positions never grow with depth, so the
+                      ;; first choice at another position ends the scan.
                       (xb-lea-rax-rip xb exit-pc)
                       ;; mov r10, rsp
                       (xb-bytes* xb #x49 #x89 #xe2)
@@ -1005,9 +1007,9 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                       ;; cmp qword [r10], 0 ; jne next-lbl
                       (xb-bytes* xb #x49 #x83 #x3a #x00)
                       (xb-jcc32 xb #x85 next-lbl)
-                      ;; cmp [r10 + 8], rsi ; jne next-lbl
+                      ;; cmp [r10 + 8], rsi ; jne push-lbl
                       (xb-bytes* xb #x49 #x39 #x72 #x08)
-                      (xb-jcc32 xb #x85 next-lbl)
+                      (xb-jcc32 xb #x85 push-lbl)
                       ;; cmp [r10 + 16], rax ; je exit-pc
                       (xb-bytes* xb #x49 #x39 #x42 #x10)
                       (xb-jcc32 xb #x84 exit-pc)
