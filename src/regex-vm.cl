@@ -730,6 +730,224 @@ ends, or -1 if it does not match."
                          (+ pc 4))))))
      ,@body))
 
+;; VM-DISPATCH is made from the functions below.  Each of those that end in
+;; -CLAUSES returns clauses of the RE-CASE of the instructions, for the
+;; instructions that are alike.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %vm-text-clauses ()
+    "The clauses of the end of the regexp, and of the instructions that read
+one character or a string."
+    '((no-op (incf pc))
+      ;; The end of the regexp.
+      (succeed
+       (let ((last (match-end-here)))
+         (if last
+             (return-from match last)
+             (go fail))))
+      ;; A string, which is in the constants.
+      (exactn (take-to (literal-end (svref consts operand))))
+      ;; A back-reference to the group OPERAND.
+      (duplicate (take-to (group-end operand)))
+      ;; Any one character.
+      (anychar
+       (when (>= pos stop) (go fail))
+       (multiple-value-bind (cp next-pos) (decode-at pos)
+         (when (< cp 0) (go fail))
+         (setf pos next-pos))
+       (incf pc))
+      ;; One character of the set that is in the constants.
+      (charset
+       (when (>= pos stop) (go fail))
+       (let ((charset (svref consts operand)))
+         (multiple-value-bind (cp next-pos) (decode-at pos)
+           (when (< cp 0) (go fail))
+           (let ((folded (fold-code cp case-fold utf8)))
+             (unless (vm-charset-matches charset folded cp case-fold utf8)
+               (go fail)))
+           (setf pos next-pos)
+           (incf pc))))
+      ;; One character in the syntax class OPERAND, such as \w, or
+      ;; one that is not, for NOTSYNTAXSPEC.
+      (syntaxspec
+       (when (>= pos stop) (go fail))
+       (multiple-value-bind (cp next-pos) (decode-at pos)
+         (unless (and (>= cp 0) (syntax-match-p operand cp)) (go fail))
+         (setf pos next-pos)
+         (incf pc)))
+      (notsyntaxspec
+       (when (>= pos stop) (go fail))
+       (multiple-value-bind (cp next-pos) (decode-at pos)
+         (when (or (< cp 0) (syntax-match-p operand cp)) (go fail))
+         (setf pos next-pos)
+         (incf pc)))))
+
+  (defun %vm-skip-charset-clause ()
+    "The clause of SKIP-CHARSET, which takes the characters of a set."
+    '(;; A set.  It looks for the first byte that is not in it with
+      ;; SIMD, when the set is of a kind that can be done that way,
+      ;; and else character by character.
+      skip-charset
+      (let* ((charset (the re-charset (svref consts operand)))
+             (kind (cs-skip-kind charset)))
+        (when (< pos stop)
+          (case kind
+            (:byte
+             (let ((hit (simd-find-u8-sap-forward
+                         sap pos stop (cs-skip-byte charset))))
+               (declare (type fixnum hit))
+               (setf pos (%valid-run-end utf8 sap pos
+                                         (if (< hit 0) stop hit)))))
+            (:lut
+             (let ((hit (simd-find-ascii-lut-sap-forward
+                         sap pos stop (cs-skip-lut-wide charset))))
+               (declare (type fixnum hit))
+               (setf pos (%valid-run-end utf8 sap pos
+                                         (if (< hit 0) stop hit)))))
+            (:lut-or-nonascii
+             (let ((hit (simd-find-ascii-lut-or-nonascii-sap-forward
+                         sap pos stop (cs-skip-lut-wide charset))))
+               (declare (type fixnum hit))
+               (setf pos (if (< hit 0) stop hit))))
+            (t
+             (loop while (< pos stop)
+                   do (multiple-value-bind (cp next-pos) (decode-at pos)
+                        (when (< cp 0) (return))
+                        (let ((folded (fold-code cp case-fold utf8)))
+                          (unless (vm-charset-matches
+                                   charset folded cp case-fold utf8)
+                            (return)))
+                        (setf pos next-pos)))))))
+      (incf pc)))
+
+  (defun %vm-skip-syntax-clauses ()
+    "The clauses of SKIP-SYNTAX and SKIP-NOTSYNTAX, which take the characters
+of a syntax class, or those that are not in it."
+    '(;; A syntax class, or what is not in it for SKIP-NOTSYNTAX.
+      ;; SIMD finds the first ASCII byte outside of it, or the first
+      ;; byte that is not ASCII, which has to be looked at.
+      (skip-syntax
+       (when (< pos stop)
+         (let* ((lut (if (= operand +sword+)
+                         *word-stop-lut-wide*
+                         *space-stop-lut-wide*))
+                (hit (simd-find-ascii-lut-or-nonascii-sap-forward
+                      sap pos stop lut)))
+           (declare (type fixnum hit))
+           (setf pos (if (< hit 0) stop hit))
+           (when utf8
+             (loop while (< pos stop)
+                   do (multiple-value-bind (cp next-pos) (decode-at pos)
+                        (unless (syntax-match-p operand cp) (return))
+                        (setf pos next-pos))))))
+       (incf pc))
+      (skip-notsyntax
+       (when (< pos stop)
+         (let ((lut (if (= operand +sword+)
+                        *notword-stop-lut-wide*
+                        *notspace-stop-lut-wide*)))
+           (if utf8
+               (let ((hit (simd-find-ascii-lut-or-nonascii-sap-forward
+                           sap pos stop lut)))
+                 (declare (type fixnum hit))
+                 (setf pos (if (< hit 0) stop hit))
+                 (loop while (< pos stop)
+                       do (multiple-value-bind (cp next-pos) (decode-at pos)
+                            (when (or (< cp 0) (syntax-match-p operand cp))
+                              (return))
+                            (setf pos next-pos))))
+               (let ((hit (simd-find-ascii-lut-sap-forward sap pos stop lut)))
+                 (declare (type fixnum hit))
+                 (setf pos (if (< hit 0) stop hit))))))
+       (incf pc))))
+
+  (defun %vm-skip-clauses ()
+    "The clauses of the four skip instructions.  They take as many characters
+as they can in one go, and leave no choice behind.  They replace a loop over
+one character, such as .* or [a-z]*, where what follows the loop can never
+start with a character the loop could take, so giving characters back could
+not help."
+    `(;; This is .*, which reads up to STOP.
+      (skip-anychar
+       (setf pos (if utf8 (utf8-valid-end sap pos stop) stop))
+       (incf pc))
+      ,(%vm-skip-charset-clause)
+      ,@(%vm-skip-syntax-clauses)))
+
+  (defun %vm-group-and-assertion-clauses ()
+    "The clauses of the instructions of a group, and of the assertions."
+    '(;; The start and end of the group OPERAND.
+      (start-memory
+       (save-register operand)
+       (setf (aref registers (* 2 operand)) pos)
+       (incf pc))
+      (stop-memory
+       (setf (aref registers (1+ (* 2 operand))) pos)
+       (incf pc))
+      ;; Assertions.  They read nothing, and fail if they do not hold.
+      (begline (require-that (line-start-p)))
+      (endline (require-that (line-end-p)))
+      (begbuf (require-that (= pos beg)))
+      (endbuf (require-that (= pos end)))
+      (wordbound (require-that (word-boundary-p)))
+      (notwordbound (require-that (not (word-boundary-p))))
+      (wordbeg (require-that (word-start-p)))
+      (wordend (require-that (word-end-p)))))
+
+  (defun %vm-choice-clauses ()
+    "The clauses of the jumps, of the choices and of the counted loops."
+    '(;; Go to the instruction OPERAND after this one.
+      (jump (incf pc operand))
+      ;; Go on with the next instruction, and leave the instruction
+      ;; OPERAND after this one as a choice.  This is how an
+      ;; alternative or a ? is run.
+      (on-failure-jump
+       (when (and memo (triedp))
+         (go fail))
+       (push-choice pc pos)
+       (incf pc))
+      ;; The same, for the start of a loop whose body may read
+      ;; nothing.  If this instruction already made a choice at this
+      ;; position, the loop has gone round without reading anything,
+      ;; and it leaves by jumping instead of going round again.
+      (on-failure-jump-loop
+       (cond ((loop-found-p pc)
+              (incf pc operand))
+             ((and memo (triedp))
+              (go fail))
+             (t
+              (push-choice pc pos)
+              (incf pc))))
+      (on-failure-jump-nastyloop
+       (unless (loop-found-p (1- pc))
+         (when (and memo (triedp))
+           (go fail))
+         (push-choice pc pos))
+       (incf pc))
+      ;; A counted loop such as a{2,5}.  A counter is set to zero,
+      ;; and goes up by one in each round.  COUNTER-LOOP decides
+      ;; whether to run another round.
+      (counter-reset
+       (save-counter operand)
+       (setf (aref counters operand) 0)
+       (incf pc))
+      (counter-loop
+       (setf pc (counter-loop-target operand)))
+      (counter-next
+       (save-counter operand)
+       (incf (aref counters operand))
+       (incf pc (re-signed-32 (aref ops (+ pc 1)))))))
+
+  (defun %vm-fail-forms ()
+    "The code after the tag FAIL, which backtracks."
+    '(;; Backtrack.  There is a match to give back if the POSIX search
+      ;; has kept one.
+      (when (= (incf failures) +vm-memo-after+)
+        (setf memo (make-choice-memo regexp)))
+      (if (backtrack)
+          (go next)
+          (return-from match (if best-registers (best) -1))))))
+
 (defmacro vm-dispatch ()
   "Run the instructions from PC until the match ends.  Return where it ends,
 or -1.  The tag NEXT runs the next instruction, and the tag FAIL backtracks."
@@ -750,191 +968,13 @@ or -1.  The tag NEXT runs the next instruction, and the tag FAIL backtracks."
                  (operand (re-word-operand word)))
             (declare (type fixnum op operand))
             (re-case op
-              (no-op (incf pc))
-              ;; The end of the regexp.
-              (succeed
-               (let ((last (match-end-here)))
-                 (if last
-                     (return-from match last)
-                     (go fail))))
-              ;; A string, which is in the constants.
-              (exactn (take-to (literal-end (svref consts operand))))
-              ;; A back-reference to the group OPERAND.
-              (duplicate (take-to (group-end operand)))
-              ;; Any one character.
-              (anychar
-               (when (>= pos stop) (go fail))
-               (multiple-value-bind (cp next-pos) (decode-at pos)
-                 (when (< cp 0) (go fail))
-                 (setf pos next-pos))
-               (incf pc))
-              ;; One character of the set that is in the constants.
-              (charset
-               (when (>= pos stop) (go fail))
-               (let ((charset (svref consts operand)))
-                 (multiple-value-bind (cp next-pos) (decode-at pos)
-                   (when (< cp 0) (go fail))
-                   (let ((folded (fold-code cp case-fold utf8)))
-                     (unless (vm-charset-matches charset folded cp case-fold utf8)
-                       (go fail)))
-                   (setf pos next-pos)
-                   (incf pc))))
-              ;; One character in the syntax class OPERAND, such as \w, or
-              ;; one that is not, for NOTSYNTAXSPEC.
-              (syntaxspec
-               (when (>= pos stop) (go fail))
-               (multiple-value-bind (cp next-pos) (decode-at pos)
-                 (unless (and (>= cp 0) (syntax-match-p operand cp)) (go fail))
-                 (setf pos next-pos)
-                 (incf pc)))
-              (notsyntaxspec
-               (when (>= pos stop) (go fail))
-               (multiple-value-bind (cp next-pos) (decode-at pos)
-                 (when (or (< cp 0) (syntax-match-p operand cp)) (go fail))
-                 (setf pos next-pos)
-                 (incf pc)))
-              ;; The four skip instructions take as many characters as they
-              ;; can in one go, and leave no choice behind.  They replace a
-              ;; loop over one character, such as .* or [a-z]*, where what
-              ;; follows the loop can never start with a character the loop
-              ;; could take, so giving characters back could not help.
-              ;;
-              ;; This is .*, which reads up to STOP.
-              (skip-anychar
-               (setf pos (if utf8 (utf8-valid-end sap pos stop) stop))
-               (incf pc))
-              ;; A set.  It looks for the first byte that is not in it with
-              ;; SIMD, when the set is of a kind that can be done that way,
-              ;; and else character by character.
-              (skip-charset
-               (let* ((charset (the re-charset (svref consts operand)))
-                      (kind (cs-skip-kind charset)))
-                 (when (< pos stop)
-                   (case kind
-                     (:byte
-                      (let ((hit (simd-find-u8-sap-forward
-                                  sap pos stop (cs-skip-byte charset))))
-                        (declare (type fixnum hit))
-                        (setf pos (%valid-run-end utf8 sap pos
-                                                  (if (< hit 0) stop hit)))))
-                     (:lut
-                      (let ((hit (simd-find-ascii-lut-sap-forward
-                                  sap pos stop (cs-skip-lut-wide charset))))
-                        (declare (type fixnum hit))
-                        (setf pos (%valid-run-end utf8 sap pos
-                                                  (if (< hit 0) stop hit)))))
-                     (:lut-or-nonascii
-                      (let ((hit (simd-find-ascii-lut-or-nonascii-sap-forward
-                                  sap pos stop (cs-skip-lut-wide charset))))
-                        (declare (type fixnum hit))
-                        (setf pos (if (< hit 0) stop hit))))
-                     (t
-                      (loop while (< pos stop)
-                            do (multiple-value-bind (cp next-pos) (decode-at pos)
-                                 (when (< cp 0) (return))
-                                 (let ((folded (fold-code cp case-fold utf8)))
-                                   (unless (vm-charset-matches charset folded cp case-fold utf8)
-                                     (return)))
-                                 (setf pos next-pos)))))))
-               (incf pc))
-              ;; A syntax class, or what is not in it for SKIP-NOTSYNTAX.
-              ;; SIMD finds the first ASCII byte outside of it, or the first
-              ;; byte that is not ASCII, which has to be looked at.
-              (skip-syntax
-               (when (< pos stop)
-                 (let* ((lut (if (= operand +sword+) *word-stop-lut-wide* *space-stop-lut-wide*))
-                        (hit (simd-find-ascii-lut-or-nonascii-sap-forward sap pos stop lut)))
-                   (declare (type fixnum hit))
-                   (setf pos (if (< hit 0) stop hit))
-                   (when utf8
-                     (loop while (< pos stop)
-                           do (multiple-value-bind (cp next-pos) (decode-at pos)
-                                (unless (syntax-match-p operand cp) (return))
-                                (setf pos next-pos))))))
-               (incf pc))
-              (skip-notsyntax
-               (when (< pos stop)
-                 (let ((lut (if (= operand +sword+) *notword-stop-lut-wide* *notspace-stop-lut-wide*)))
-                   (if utf8
-                       (let ((hit (simd-find-ascii-lut-or-nonascii-sap-forward sap pos stop lut)))
-                         (declare (type fixnum hit))
-                         (setf pos (if (< hit 0) stop hit))
-                         (loop while (< pos stop)
-                               do (multiple-value-bind (cp next-pos) (decode-at pos)
-                                    (when (or (< cp 0) (syntax-match-p operand cp))
-                                      (return))
-                                    (setf pos next-pos))))
-                       (let ((hit (simd-find-ascii-lut-sap-forward sap pos stop lut)))
-                         (declare (type fixnum hit))
-                         (setf pos (if (< hit 0) stop hit))))))
-               (incf pc))
-              ;; The start and end of the group OPERAND.
-              (start-memory
-               (save-register operand)
-               (setf (aref registers (* 2 operand)) pos)
-               (incf pc))
-              (stop-memory
-               (setf (aref registers (1+ (* 2 operand))) pos)
-               (incf pc))
-              ;; Assertions.  They read nothing, and fail if they do not hold.
-              (begline (require-that (line-start-p)))
-              (endline (require-that (line-end-p)))
-              (begbuf (require-that (= pos beg)))
-              (endbuf (require-that (= pos end)))
-              (wordbound (require-that (word-boundary-p)))
-              (notwordbound (require-that (not (word-boundary-p))))
-              (wordbeg (require-that (word-start-p)))
-              (wordend (require-that (word-end-p)))
-              ;; Go to the instruction OPERAND after this one.
-              (jump (incf pc operand))
-              ;; Go on with the next instruction, and leave the instruction
-              ;; OPERAND after this one as a choice.  This is how an
-              ;; alternative or a ? is run.
-              (on-failure-jump
-               (when (and memo (triedp))
-                 (go fail))
-               (push-choice pc pos)
-               (incf pc))
-              ;; The same, for the start of a loop whose body may read
-              ;; nothing.  If this instruction already made a choice at this
-              ;; position, the loop has gone round without reading anything,
-              ;; and it leaves by jumping instead of going round again.
-              (on-failure-jump-loop
-               (cond ((loop-found-p pc)
-                      (incf pc operand))
-                     ((and memo (triedp))
-                      (go fail))
-                     (t
-                      (push-choice pc pos)
-                      (incf pc))))
-              (on-failure-jump-nastyloop
-               (unless (loop-found-p (1- pc))
-                 (when (and memo (triedp))
-                   (go fail))
-                 (push-choice pc pos))
-               (incf pc))
-              ;; A counted loop such as a{2,5}.  A counter is set to zero,
-              ;; and goes up by one in each round.  COUNTER-LOOP decides
-              ;; whether to run another round.
-              (counter-reset
-               (save-counter operand)
-               (setf (aref counters operand) 0)
-               (incf pc))
-              (counter-loop
-               (setf pc (counter-loop-target operand)))
-              (counter-next
-               (save-counter operand)
-               (incf (aref counters operand))
-               (incf pc (re-signed-32 (aref ops (+ pc 1))))))
+              ,@(%vm-text-clauses)
+              ,@(%vm-skip-clauses)
+              ,@(%vm-group-and-assertion-clauses)
+              ,@(%vm-choice-clauses))
             (go next))
         fail
-          ;; Backtrack.  There is a match to give back if the POSIX search
-          ;; has kept one.
-          (when (= (incf failures) +vm-memo-after+)
-            (setf memo (make-choice-memo regexp)))
-          (if (backtrack)
-              (go next)
-              (return-from match (if best-registers (best) -1)))))))
+          ,@(%vm-fail-forms)))))
 
 (defmacro vm-body ()
   "Run one match, where the macros above bind the variables and the functions."
