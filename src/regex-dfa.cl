@@ -441,7 +441,8 @@ has matched or ended."
 (defun %finish-lanes (dfa sap lanes count)
   "Run the first COUNT pieces of LANES to their ends, one after another.  Return
 where the first of them matched and +DFA-MATCH+, or else where the last ended
-and its state, which is nil if the DFA gave up."
+and its state, which is nil if the DFA gave up, or :LOST if the table was
+cleared, and the states of the pieces are gone."
   (declare (type line-dfa dfa)
            (type lanes lanes)
            (type (integer 0 4) count))
@@ -452,7 +453,7 @@ and its state, which is nil if the DFA gave up."
     (dotimes (i count (values at entry))
       ;; a cleared table has forgotten the states of the other pieces
       (unless (= clears (dfa-clears dfa))
-        (return (values (aref (lane-at lanes) i) nil)))
+        (return (values (aref (lane-at lanes) i) :lost)))
       (multiple-value-setq (at entry)
         (%run-dfa dfa sap (aref (lane-at lanes) i) (aref (lane-end lanes) i)
                   (aref (lane-entry lanes) i)))
@@ -495,7 +496,11 @@ longer be told, or nil."
     (loop
       (%side-by-side dfa sap lanes)
       (when (zerop (the fixnum (%steps-left lanes)))
-        (return (%finish-lanes dfa sap lanes 4)))
+        (return (multiple-value-bind (at entry)
+                    (%finish-lanes dfa sap lanes 4)
+                  (if (eq entry :lost)
+                      (%run-dfa dfa sap start stop)
+                      (values at entry)))))
       (let ((event (%step-lanes dfa sap lanes)))
         (cond ((eq event :lost)
                (return (%run-dfa dfa sap start stop)))
@@ -504,6 +509,8 @@ longer be told, or nil."
                (let ((match (aref (lane-at lanes) event)))
                  (multiple-value-bind (at entry)
                      (%finish-lanes dfa sap lanes event)
+                   (when (eq entry :lost)
+                     (return (%run-dfa dfa sap start stop)))
                    (return (if (and (plusp (the fixnum event))
                                     (or (not entry)
                                         (= (the fixnum entry) +dfa-match+)))
