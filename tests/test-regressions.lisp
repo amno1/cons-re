@@ -84,6 +84,13 @@ number of lines."
 (check "backward 1 0" (search-from "[a-z]+=" "aaa=" 1 0 :dialect :ere)
        '(1 #(1 4)))
 
+;; a back-reference to a letter that is in the other case
+(check "backref fold" (forward "(é)\\1" "éÉ" :dialect :ere :case-fold t)
+       '(0 #(0 4)))
+(check "backref fold ascii" (forward "(a)\\1" "aA" :dialect :ere :case-fold t)
+       '(0 #(0 2)))
+(check "backref no fold" (forward "(é)\\1" "éÉ" :dialect :ere) '(nil nil))
+
 ;; a pattern of octets is the text they hold, and may be looked up again
 (check "octets pattern" (re-pattern (compile-regexp (octets "é"))) "é")
 (let ((a (cached-compile-regexp (octets "abc") :dialect :ere))
