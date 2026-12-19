@@ -1425,73 +1425,93 @@ has vectors."
                                 (aref ,wide (+ 64 (logand (ash ,b -4) 15))))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %gen-cr-scan-form (name kind invert-p not-found-expr width wmask)
+  (defun %cr-scan-bindings (kind)
+    "The vectors that the scanner of KIND needs, as bindings of a LET*."
+    (let ((ranges (member kind '(:range :range2 :neg-range)))
+          (lut (member kind '(:pos-lut :neg-lut))))
+      `(,@(when ranges
+            `((lo0-v (%broadcast-8 lo0))
+              (span0-v (%broadcast-8 span0))
+              (zero-v (%broadcast-8 0))))
+        ,@(when (eq kind :range2)
+            `((lo1-v (%broadcast-8 lo1))
+              (span1-v (%broadcast-8 span1))))
+        ,@(when (eq kind :neg-bytes2)
+            `((t0 (%broadcast-8 b0))
+              (t1 (%broadcast-8 b1))))
+        ,@(when (eq kind :neg-range)
+            `((delim-v (%broadcast-8 delim))))
+        ,@(when lut
+            `((tables (sb-sys:vector-sap
+                       (the (simple-array (unsigned-byte 8) (128)) wide)))
+              (low (%load-8 tables 0))
+              (high (%load-8 tables 64))
+              (nibble (%broadcast-8 15)))))))
+
+  (defun %cr-scan-hit-mask (kind invert-p width pos-form)
+    "The mask of the vector at POS-FORM, with a bit for each byte that the
+scanner is looking for.  With INVERT-P that is a byte that is not in the set."
+    (declare (type (integer 1 64) width))
+    (let ((raw `(%cr-match-mask ,kind (%load-8 sap ,pos-form)
+                                lo0-v span0-v lo1-v span1-v
+                                t0 t1 delim-v low high nibble zero-v)))
+      (if invert-p `(logxor ,raw (ldb (byte ,width 0) -1)) raw)))
+
+  (defun %cr-scan-vectors (name kind invert-p not-found-expr width)
+    "The code that looks at the vectors of WIDTH bytes from START, and the
+last one, which overlaps the one before.  It returns from NAME."
+    (declare (type (integer 1 64) width))
+    `(when (>= (- end start) ,width)
+       (,@(if (member kind '(:pos-lut :neg-lut))
+              '(sb-sys:with-pinned-objects (wide))
+              '(progn))
+        (let* ,(%cr-scan-bindings kind)
+          ,@(when (member kind '(:range :range2 :neg-range))
+              '((declare (ignorable zero-v))))
+          (loop while (<= (+ i ,width) end)
+                do (let ((mask ,(%cr-scan-hit-mask kind invert-p width 'i)))
+                     (declare (type (unsigned-byte 64) mask))
+                     (when (plusp mask)
+                       (return-from ,name
+                         (+ i (the (mod 64) (ftzcnt mask))))))
+                   (incf i ,width))
+          (when (< i end)
+            (let* ((tail-i (- end ,width))
+                   (skip (- i tail-i))
+                   (mask (ash (the (unsigned-byte 64)
+                                   ,(%cr-scan-hit-mask kind invert-p width
+                                                       'tail-i))
+                              (- skip))))
+              (declare (type fixnum tail-i skip)
+                       (type (unsigned-byte 64) mask))
+              (when (plusp mask)
+                (return-from ,name (+ i (the (mod 64) (ftzcnt mask)))))))
+          (return-from ,name ,not-found-expr)))))
+
+  (defun %cr-scan-scalar (name kind invert-p)
+    "The code that looks at the bytes that are left, one at a time."
+    (let ((in-set `(%cr-scalar-match-p
+                    ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
+                    (the (simple-array (unsigned-byte 8) (128)) wide))))
+      `(loop while (< i end)
+             for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap i)
+             do (when ,(if invert-p `(not ,in-set) in-set)
+                  (return-from ,name i))
+                (incf i))))
+
+  (defun %gen-cr-scan-form (name kind invert-p not-found-expr width)
+    "The body of a scanner of KIND, which returns from NAME the first byte
+that is in the set, or with INVERT-P the first that is not."
     (declare (type (integer 0 64) width))
-    (let ((need-lut (member kind '(:pos-lut :neg-lut))))
-      (labels ((hit-mask-expr (pos-form)
-                 (let ((raw `(%cr-match-mask ,kind (%load-8 sap ,pos-form)
-                                             lo0-v span0-v lo1-v span1-v
-                                             t0 t1 delim-v low high nibble zero-v)))
-                   (if invert-p `(logxor ,raw ,wmask) raw))))
-        `(let ((i start))
-           (declare (type fixnum i))
-           ,@(when (plusp width)
-               `((when (>= (- end start) ,width)
-                   (,@(if need-lut
-                          `(sb-sys:with-pinned-objects (wide))
-                          `(progn))
-                    (let* (,@(when (member kind '(:range :range2 :neg-range))
-                               `((lo0-v (%broadcast-8 lo0))
-                                 (span0-v (%broadcast-8 span0))
-                                 (zero-v (%broadcast-8 0))))
-                           ,@(when (eq kind :range2)
-                               `((lo1-v (%broadcast-8 lo1))
-                                 (span1-v (%broadcast-8 span1))))
-                           ,@(when (eq kind :neg-bytes2)
-                               `((t0 (%broadcast-8 b0))
-                                 (t1 (%broadcast-8 b1))))
-                           ,@(when (eq kind :neg-range)
-                               `((delim-v (%broadcast-8 delim))))
-                           ,@(when need-lut
-                               `((tables (sb-sys:vector-sap
-                                          (the (simple-array (unsigned-byte 8) (128)) wide)))
-                                 (low (%load-8 tables 0))
-                                 (high (%load-8 tables 64))
-                                 (nibble (%broadcast-8 15)))))
-                      ,@(when (member kind '(:range :range2 :neg-range))
-                          `((declare (ignorable zero-v))))
-                      (loop while (<= (+ i ,width) end)
-                            do (let ((mask ,(hit-mask-expr 'i)))
-                                 (declare (type (unsigned-byte 64) mask))
-                                 (when (plusp mask)
-                                   (return-from ,name (+ i (the (mod 64) (ftzcnt mask))))))
-                               (incf i ,width))
-                      (when (< i end)
-                        (let* ((tail-i (- end ,width))
-                               (skip (- i tail-i))
-                               (mask (ash (the (unsigned-byte 64) ,(hit-mask-expr 'tail-i))
-                                          (- skip))))
-                          (declare (type fixnum tail-i skip)
-                                   (type (unsigned-byte 64) mask))
-                          (when (plusp mask)
-                            (return-from ,name (+ i (the (mod 64) (ftzcnt mask)))))))
-                      (return-from ,name ,not-found-expr))))))
-           (loop while (< i end)
-                 for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap i)
-                 do (when ,(if invert-p
-                               `(not (%cr-scalar-match-p ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
-                                                         (the (simple-array (unsigned-byte 8) (128)) wide)))
-                               `(%cr-scalar-match-p ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
-                                                    (the (simple-array (unsigned-byte 8) (128)) wide)))
-                      (return-from ,name i))
-                    (incf i))
-           ,not-found-expr)))))
+    `(let ((i start))
+       (declare (type fixnum i))
+       ,@(when (plusp width)
+           (list (%cr-scan-vectors name kind invert-p not-found-expr width)))
+       ,(%cr-scan-scalar name kind invert-p)
+       ,not-found-expr)))
 
 (defmacro %define-cr-scanner (name invert-p not-found-expr)
-  ;; WMASK is a 64-bit integer that is boxed to be put into the form.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let* ((width (regex-simd-width 1))
-         (wmask (if (= width 64) #xffffffffffffffff #xffffffff)))
+  (let ((width (regex-simd-width 1)))
     (declare (type (integer 0 64) width))
     `(progn
      (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
@@ -1519,12 +1539,11 @@ has vectors."
                   (type fixnum hi0 hi1)
                   (ignorable lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))
          (ecase (cr-kind cr)
-           (:range      ,(%gen-cr-scan-form name :range invert-p not-found-expr width wmask))
-           (:range2     ,(%gen-cr-scan-form name :range2 invert-p not-found-expr width wmask))
-           (:pos-lut    ,(%gen-cr-scan-form name :pos-lut invert-p not-found-expr width wmask))
-           (:neg-bytes2 ,(%gen-cr-scan-form name :neg-bytes2 invert-p not-found-expr width wmask))
-           (:neg-range  ,(%gen-cr-scan-form name :neg-range invert-p not-found-expr width wmask))
-           (:neg-lut    ,(%gen-cr-scan-form name :neg-lut invert-p not-found-expr width wmask))))))))
+           ,@(loop for kind in '(:range :range2 :pos-lut :neg-bytes2
+                                 :neg-range :neg-lut)
+                   collect `(,kind ,(%gen-cr-scan-form
+                                     name kind invert-p not-found-expr
+                                     width)))))))))
 
 (%define-cr-scanner simd-find-charset-run-start-sap nil -1)
 (%define-cr-scanner simd-find-charset-run-end-sap t end)
