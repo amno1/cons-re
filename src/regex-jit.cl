@@ -687,6 +687,13 @@ Leave the match to the interpreter where the bits do not decide the byte."
     (xb-bytes* xb #x4d #x89 #x91)
     (xb-u32 xb (* 8 slot)))
 
+  (defun emit-stack-check (xb)
+    "Emit a jump to :OVERFLOW if the stack of choices has no room for a frame."
+    (declare (type x64-buf xb))
+    ;; cmp rsp, r14 ; jbe :overflow
+    (xb-bytes* xb #x4c #x39 #xf4)
+    (xb-jcc32 xb #x86 :overflow))
+
   (defun emit-save-reg-undo (xb regnum labels)
     "Save the old value of the register REGNUM on the stack, so that going back
 to a choice can restore it.  Nothing is saved if there is no choice on the
@@ -699,9 +706,7 @@ stack, which is when rsp is not below rbx."
       ;; cmp rsp, rbx ; jae skip
       (xb-bytes* xb #x48 #x39 #xdc)
       (xb-jcc32 xb #x83 skip)
-      ;; cmp rsp, r14 ; jbe :overflow
-      (xb-bytes* xb #x4c #x39 #xf4)
-      (xb-jcc32 xb #x86 :overflow)
+      (emit-stack-check xb)
       ;; mov r10, [r9 + 8*slot] ; mov r11, [r9 + 8*slot + 8]
       (xb-bytes* xb #x4d #x8b #x91) (xb-u32 xb (* 8 slot))
       (xb-bytes* xb #x4d #x8b #x99) (xb-u32 xb (+ (* 8 slot) 8))
@@ -718,8 +723,7 @@ stack, which is when rsp is not below rbx."
     (let ((skip (gensym "SCU")))
       (xb-bytes* xb #x48 #x39 #xdc)
       (xb-jcc32 xb #x83 skip)
-      (xb-bytes* xb #x4c #x39 #xf4)
-      (xb-jcc32 xb #x86 :overflow)
+      (emit-stack-check xb)
       ;; mov r11, [rbx + 8*cnum] ; push 0 ; push r11 ; push tag
       (xb-bytes* xb #x4c #x8b #x9b) (xb-u32 xb (* 8 cnum))
       (xb-bytes* xb #x6a #x00 #x41 #x53 #x68)
@@ -927,6 +931,594 @@ byte is not what the text has."
     "The number of failures after which the code leaves a match to the VM,
 which does not try a choice twice.")
 
+  ;; What the functions that emit the code of one regexp have in common.
+  (defstruct (jit-code (:conc-name jc-) (:copier nil))
+    (xb (make-x64-buf) :type x64-buf)
+    (labels (make-hash-table :test 'eql) :type hash-table)
+    (ops (make-array 0 :element-type '(unsigned-byte 32)) :type u32-vector)
+    (consts #() :type simple-vector)
+    (delim 10 :type fixnum)
+    (multiline nil)
+    (case-fold nil)
+    (utf8 nil)
+    (groups 0 :type fixnum)
+    ;; the code backtracks
+    (has-bt nil)
+    (ncounters 0 :type fixnum)
+    ;; The code counts how many choices have failed, to give up after
+    ;; +JIT-MOST-FAILURES+ and let the VM take over, as the VM can avoid
+    ;; trying a choice twice.  It needs a counter for that, and the VM could
+    ;; not avoid anything with counters or with a back-reference, so then it
+    ;; does not count.
+    (counting nil)
+    ;; the bytes on the stack for the counters
+    (cnt-bytes 0 :type fixnum)
+    ;; the length of the string that the prefilter has found already, or nil
+    (pf-skip nil)
+    ;; the instruction of the run that a failure may skip past, or nil
+    (skip-pc nil)
+    ;; where a failure jumps to
+    (fail :fail))
+
+  (defun %jit-instruction-length (ops pc)
+    "Return the number of words of the instruction at PC of OPS."
+    (declare (type u32-vector ops)
+             (type fixnum pc))
+    (1+ (the fixnum (svref *re-opcode-extras* (re-word-op (aref ops pc))))))
+
+  (defun %jit-backref-p (ops)
+    "True if one of the instructions OPS is a back-reference."
+    (declare (type u32-vector ops))
+    (loop for pc = 0 then (+ pc (%jit-instruction-length ops pc))
+          while (< pc (length ops))
+          thereis (= (re-word-op (aref ops pc)) +re-duplicate+)))
+
+  (defun %jit-prefilter-skip (regexp has-bt)
+    "Return the length of the first string of REGEXP if the prefilter has found
+it already, so that a caller may start after it.  Else return nil."
+    (let ((pf (re-prefilter regexp))
+          (ops (re-ops regexp))
+          (consts (re-consts regexp)))
+      (and (not has-bt)
+           (eq (pf-kind pf) :literal)
+           (zerop (pf-offset pf))
+           (eq (not (null (pf-case-fold pf)))
+               (not (null (re-case-fold regexp))))
+           (> (length ops) 1)
+           (= (re-word-op (aref ops 0)) +re-exactn+)
+           (let ((lit0 (the ub8-vector
+                            (svref consts (re-word-operand (aref ops 0)))))
+                 (plit (the ub8-vector (pf-lit pf))))
+             (and (plusp (length lit0))
+                  (= (length lit0) (length plit))
+                  (equalp lit0 plit)
+                  (not (find (re-line-delim regexp) lit0))
+                  (length plit))))))
+
+  (defun %make-jit-code (regexp has-bt)
+    "Return what is needed to emit the code of REGEXP, which has to backtrack
+if HAS-BT."
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let* ((ops (re-ops regexp))
+           (consts (re-consts regexp))
+           (case-fold (re-case-fold regexp))
+           (ncounters (re-counter-count regexp))
+           (counting (and has-bt (zerop ncounters) (not (%jit-backref-p ops))))
+           (pf-skip (%jit-prefilter-skip regexp has-bt)))
+      (make-jit-code
+       :ops ops
+       :consts consts
+       :delim (re-line-delim regexp)
+       :multiline (re-multiline regexp)
+       :case-fold case-fold
+       :utf8 (re-utf8 regexp)
+       :groups (min (re-group-count regexp) +re-max-regnum+)
+       :has-bt has-bt
+       :ncounters ncounters
+       :counting counting
+       :cnt-bytes (* 8 (if counting 1 ncounters))
+       :pf-skip pf-skip
+       :skip-pc (unless (or has-bt pf-skip)
+                  (%jit-fail-skip-pc ops consts (length ops) (re-utf8 regexp)
+                                     case-fold)))))
+
+  (defun %jit-emit-leave (j)
+    "Emit the giving back of what the prologue took from the stack, which is
+the room for the counters, and rbx and r14."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (cnt-bytes (jc-cnt-bytes j)))
+      (when (plusp cnt-bytes)
+        ;; add rsp, cnt-bytes
+        (xb-bytes* xb #x48 #x81 #xc4)
+        (xb-u32 xb cnt-bytes))
+      ;; pop r14 ; pop rbx
+      (xb-bytes* xb #x41 #x5e #x5b)))
+
+  (defun %jit-emit-return (xb value)
+    "Emit the return of the number VALUE."
+    (declare (type x64-buf xb))
+    ;; mov rax, value ; ret
+    (xb-bytes* xb #x48 #xc7 #xc0)
+    (xb-u32 xb value)
+    (xb-u8 xb #xc3))
+
+  ;; If the code backtracks, rbx and r14 are saved and then used for the
+  ;; choices.  The counters are made room for on the stack.  rbx is where the
+  ;; stack of choices begins, which is where the code is when there is no
+  ;; choice.  r14 is the lowest address that the stack may grow to.
+  (defun %jit-emit-prologue (j)
+    "Emit what the code does first, if it backtracks."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (cnt-bytes (jc-cnt-bytes j))
+          (tagged-neg1 (ldb (byte 32 0) (ash -1 sb-vm:n-fixnum-tag-bits))))
+      (when (jc-has-bt j)
+        ;; push rbx ; push r14
+        (xb-bytes* xb #x53 #x41 #x56)
+        (when (plusp cnt-bytes)
+          ;; sub rsp, cnt-bytes
+          (xb-bytes* xb #x48 #x81 #xec)
+          (xb-u32 xb cnt-bytes))
+        ;; mov rbx, rsp ; lea r14, [rbx - +jit-bt-stack-bytes+]
+        (xb-bytes* xb #x48 #x89 #xe3)
+        (xb-bytes* xb #x4c #x8d #xb3)
+        (xb-u32 xb (- +jit-bt-stack-bytes+))
+        (when (jc-counting j)
+          ;; mov qword [rbx], failures left
+          (xb-bytes* xb #x48 #xc7 #x83)
+          (xb-u32 xb 0)
+          (xb-u32 xb +jit-most-failures+))
+        ;; A group that does not take part in the match stays at -1.
+        (loop for g from 1 to (jc-groups j)
+              do (xb-bytes* xb #x49 #xc7 #x81)
+                 (xb-u32 xb (* 16 g))
+                 (xb-u32 xb tagged-neg1)
+                 (xb-bytes* xb #x49 #xc7 #x81)
+                 (xb-u32 xb (+ (* 16 g) 8))
+                 (xb-u32 xb tagged-neg1)))))
+
+  (defun %jit-op-set (op a consts)
+    "Return the set that the instruction OP, with operand A, takes characters
+from.  It is one of the instructions for a set and the ones for a syntax
+class."
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (cond ((or (= op +re-charset+) (= op +re-skip-charset+))
+           (svref consts a))
+          ((or (= op +re-syntaxspec+) (= op +re-skip-syntax+))
+           (%jit-syntax-cs a nil))
+          (t
+           (%jit-syntax-cs a t))))
+
+  (defun %jit-emit-one-of-set (j op a)
+    "Emit the instruction OP that takes one character of a set."
+    (declare (type jit-code j)
+             (type fixnum op)
+             (type fixnum a))
+    (let ((xb (jc-xb j))
+          (fail (jc-fail j)))
+      (emit-check-avail xb 1 fail)
+      (emit-set-test xb op (%jit-op-set op a (jc-consts j)) (jc-utf8 j)
+                     (jc-case-fold j) (jc-labels j) fail)
+      (emit-advance xb 1)))
+
+  ;; A loop over a set: test a byte, step over it, go round again, and leave
+  ;; when a byte is not in the set.
+  (defun %jit-emit-set-loop (j op a)
+    "Emit the instruction OP that takes characters of a set as long as it can."
+    (declare (type jit-code j)
+             (type fixnum op)
+             (type fixnum a))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j))
+          (top (gensym "SC"))
+          (done (gensym "SCD")))
+      (setf (gethash top labels) (xb-pos xb))
+      (emit-check-avail xb 1 done)
+      (emit-set-test xb op (%jit-op-set op a (jc-consts j)) (jc-utf8 j)
+                     (jc-case-fold j) labels done)
+      (emit-advance xb 1)
+      (xb-jmp32 xb top)
+      (setf (gethash done labels) (xb-pos xb))))
+
+  (defun %jit-emit-skip (j emit)
+    "Emit what the function EMIT emits to move the position on.  In UTF-8 the
+match is left to the VM if the bytes passed over have one above 127."
+    (declare (type function emit))
+    (let ((xb (jc-xb j)))
+      (when (jc-utf8 j)
+        ;; mov r10, rsi
+        (xb-bytes* xb #x49 #x89 #xf2))
+      (funcall emit)
+      (when (jc-utf8 j)
+        (emit-ascii-guard xb (jc-labels j)))))
+
+  (defun %jit-emit-anychar (j)
+    "Emit the instruction that takes any character, which is one byte."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j)))
+      (emit-check-avail xb 1 (jc-fail j))
+      (when (jc-utf8 j)
+        ;; movzx eax, byte [rdi+rsi] ; cmp eax, #x7f ; ja :overflow
+        ;; a character above 127 is left to the interpreter,
+        ;; which tells UTF-8 from what is not
+        (xb-bytes* xb #x0f #xb6 #x04 #x37 #x83 #xf8 #x7f)
+        (xb-jcc32 xb #x87 :overflow))
+      (emit-advance xb 1)))
+
+  ;; The end of the regexp.  Take back what the stack was given, and return
+  ;; the position.
+  (defun %jit-emit-succeed (j)
+    "Emit the instruction that ends a match."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j)))
+      (when (jc-has-bt j)
+        ;; mov rsp, rbx
+        (xb-bytes* xb #x48 #x89 #xdc)
+        (%jit-emit-leave j))
+      ;; mov rax, rsi ; ret
+      (xb-bytes* xb #x48 #x89 #xf0 #xc3)))
+
+  (defun %jit-emit-edge (j compare line-test)
+    "Emit the test that the position is at an edge, with a jump to the failure
+if it is not.  COMPARE is the bytes of a comparison of the position with BEG
+or END.  If LINE-TEST is not nil, a position next to the line delimiter is an
+edge too, and LINE-TEST is the bytes of a comparison of the byte there, up to
+the delimiter."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (fail (jc-fail j))
+          (ok (gensym "EDGE")))
+      (apply #'xb-bytes* xb compare)
+      (cond ((not line-test)
+             (xb-jcc32 xb #x85 fail))
+            (t
+             (xb-jcc32 xb #x84 ok)
+             (apply #'xb-bytes* xb line-test)
+             (xb-u8 xb (jc-delim j))
+             (xb-jcc32 xb #x85 fail)
+             (setf (gethash ok (jc-labels j)) (xb-pos xb))))))
+
+  ;; A choice is three words on the stack: the address to go on at, the
+  ;; position, and a zero that marks it as a choice.  The undo frames of
+  ;; registers and counters have the same size, with other marks in the last
+  ;; word.
+  (defun %jit-emit-choice (j pc a)
+    "Emit the instruction at PC that goes on, and leaves a choice to go on at
+A instructions after it."
+    (declare (type jit-code j)
+             (type fixnum pc)
+             (type fixnum a))
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let ((xb (jc-xb j))
+          (byte (%jit-needed-byte (jc-ops j) (jc-consts j) (+ pc a)
+                                  (jc-case-fold j)))
+          (no-choice (gensym "NOCHOICE")))
+      ;; no choice is kept that would fail at once
+      (when byte
+        ;; cmp rsi, rcx ; jge no-choice
+        (xb-bytes* xb #x48 #x39 #xce)
+        (xb-jcc32 xb #x8d no-choice)
+        ;; cmp byte [rdi + rsi], byte ; jne no-choice
+        (xb-bytes* xb #x80 #x3c #x37 byte)
+        (xb-jcc32 xb #x85 no-choice))
+      (emit-stack-check xb)
+      ;; lea r10, [rip + target] ; push r10 ; push rsi ; push 0
+      (xb-lea-r10-rip xb (+ pc a))
+      (xb-bytes* xb #x41 #x52 #x56 #x6a #x00)
+      (setf (gethash no-choice (jc-labels j)) (xb-pos xb))))
+
+  (defun %jit-emit-loop-scan (j exit-pc push-label)
+    "Emit the search of the choices at this position for one that goes on at
+EXIT-PC, which means the loop has gone round without taking anything.  Jump to
+EXIT-PC if there is one, and to PUSH-LABEL if there is not."
+    (declare (type jit-code j)
+             (type fixnum exit-pc))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j))
+          (scan (gensym "CLS"))
+          (next (gensym "CLN")))
+      ;; Positions never grow with depth, so the first choice at another
+      ;; position ends the scan.
+      (xb-lea-rax-rip xb exit-pc)
+      ;; mov r10, rsp
+      (xb-bytes* xb #x49 #x89 #xe2)
+      (setf (gethash scan labels) (xb-pos xb))
+      ;; cmp r10, rbx ; jae push
+      (xb-bytes* xb #x49 #x39 #xda)
+      (xb-jcc32 xb #x83 push-label)
+      ;; cmp qword [r10], 0 ; jne next
+      (xb-bytes* xb #x49 #x83 #x3a #x00)
+      (xb-jcc32 xb #x85 next)
+      ;; cmp [r10 + 8], rsi ; jne push
+      (xb-bytes* xb #x49 #x39 #x72 #x08)
+      (xb-jcc32 xb #x85 push-label)
+      ;; cmp [r10 + 16], rax ; je exit-pc
+      (xb-bytes* xb #x49 #x39 #x42 #x10)
+      (xb-jcc32 xb #x84 exit-pc)
+      (setf (gethash next labels) (xb-pos xb))
+      ;; add r10, 24 ; jmp scan
+      (xb-bytes* xb #x49 #x83 #xc2 #x18)
+      (xb-jmp32 xb scan)))
+
+  (defun %jit-emit-counter-loop (j pc a)
+    "Emit the instruction at PC that decides whether the loop of counter A goes
+round again.  It does if the counter is below the least number, and does not
+if it has reached the most, or if the last round took nothing.  Else it may
+do either, and the exit is left as a choice."
+    (declare (type jit-code j)
+             (type fixnum pc)
+             (type fixnum a))
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let* ((xb (jc-xb j))
+           (ops (jc-ops j))
+           (minimum (re-signed-32 (aref ops (+ pc 1))))
+           (maximum (re-signed-32 (aref ops (+ pc 2))))
+           (exit-pc (+ pc (re-signed-32 (aref ops (+ pc 3)))))
+           (body (gensym "CLB"))
+           (push (gensym "CLP")))
+      ;; mov r11, [rbx + 8*a]
+      (xb-bytes* xb #x4c #x8b #x9b)
+      (xb-u32 xb (* 8 a))
+      ;; cmp r11, minimum ; jl body
+      (when (plusp minimum)
+        (xb-bytes* xb #x49 #x81 #xfb)
+        (xb-u32 xb minimum)
+        (xb-jcc32 xb #x8c body))
+      ;; if maximum >= 0: cmp r11, maximum ; jge exit
+      (when (>= maximum 0)
+        (xb-bytes* xb #x49 #x81 #xfb)
+        (xb-u32 xb maximum)
+        (xb-jcc32 xb #x8d exit-pc))
+      (%jit-emit-loop-scan j exit-pc push)
+      (setf (gethash push (jc-labels j)) (xb-pos xb))
+      ;; Push choice (exit, rsi, 0)
+      (emit-stack-check xb)
+      (xb-bytes* xb #x50 #x56 #x6a #x00)
+      (setf (gethash body (jc-labels j)) (xb-pos xb))))
+
+  (defun %jit-emit-counter-next (j pc a)
+    "Emit the instruction at PC that counts a round of the loop of counter A,
+and goes back to the loop."
+    (declare (type jit-code j)
+             (type fixnum pc)
+             (type fixnum a))
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let ((xb (jc-xb j))
+          (head-pc (+ pc (re-signed-32 (aref (jc-ops j) (+ pc 1))))))
+      (emit-save-counter-undo xb a (jc-labels j))
+      ;; inc qword [rbx + 8*a] ; jmp head-pc
+      (xb-bytes* xb #x48 #xff #x83)
+      (xb-u32 xb (* 8 a))
+      (xb-jmp32 xb head-pc)))
+
+  (defun %jit-emit-control (j pc op a)
+    "Emit the instruction OP at PC, with operand A, if it is one that tests the
+position, keeps a group or a counter, or goes somewhere."
+    (declare (type jit-code j)
+             (type fixnum pc)
+             (type fixnum op)
+             (type fixnum a))
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j)))
+      (cond
+        ((or (= op +re-wordbound+) (= op +re-notwordbound+)
+             (= op +re-wordbeg+) (= op +re-wordend+))
+         (emit-word-edge xb op (jc-utf8 j) labels (jc-fail j)))
+        ;; The edges compare the position with BEG, which is in rdx, or END,
+        ;; which is in rcx.  A line also has the line delimiter next to it.
+        ((= op +re-begbuf+)
+         (%jit-emit-edge j '(#x48 #x39 #xd6) nil))
+        ((= op +re-endbuf+)
+         (%jit-emit-edge j '(#x48 #x39 #xce) nil))
+        ((= op +re-begline+)
+         (%jit-emit-edge j '(#x48 #x39 #xd6)
+                         (and (jc-multiline j) '(#x80 #x7c #x37 #xff))))
+        ((= op +re-endline+)
+         (%jit-emit-edge j '(#x48 #x39 #xce)
+                         (and (jc-multiline j) '(#x80 #x3c #x37))))
+        ((= op +re-start-memory+)
+         (when (jc-has-bt j)
+           (emit-save-reg-undo xb a labels))
+         (emit-store-reg xb (* 2 a)))
+        ((= op +re-stop-memory+)
+         (emit-store-reg xb (1+ (* 2 a))))
+        ((= op +re-jump+)
+         (xb-jmp32 xb (+ pc a)))
+        ((= op +re-on-failure-jump+)
+         (%jit-emit-choice j pc a))
+        ;; Counters are in memory at rbx.
+        ((= op +re-counter-reset+)
+         (emit-save-counter-undo xb a labels)
+         ;; mov qword [rbx + 8*a], 0
+         (xb-bytes* xb #x48 #xc7 #x83)
+         (xb-u32 xb (* 8 a))
+         (xb-u32 xb 0))
+        ((= op +re-counter-loop+)
+         (%jit-emit-counter-loop j pc a))
+        ((= op +re-counter-next+)
+         (%jit-emit-counter-next j pc a)))))
+
+  (defun %jit-emit-instruction (j pc)
+    "Emit the instruction at PC."
+    (declare (type jit-code j)
+             (type fixnum pc))
+    (let* ((xb (jc-xb j))
+           (consts (jc-consts j))
+           (word (aref (jc-ops j) pc))
+           (op (re-word-op word))
+           (a (re-word-operand word)))
+      (cond
+        ((= op +re-no-op+))
+        ((= op +re-duplicate+)
+         (emit-backref xb a (jc-labels j) (jc-fail j)))
+        ((= op +re-succeed+)
+         (%jit-emit-succeed j))
+        ((= op +re-exactn+)
+         (emit-exactn xb (svref consts a) (jc-case-fold j) (jc-fail j)))
+        ((= op +re-anychar+)
+         (%jit-emit-anychar j))
+        ((= op +re-skip-anychar+)
+         ;; mov rsi, r8 (take everything up to stop)
+         (%jit-emit-skip j (lambda () (xb-bytes* xb #x4c #x89 #xc6))))
+        ((or (= op +re-charset+) (= op +re-syntaxspec+)
+             (= op +re-notsyntaxspec+))
+         (%jit-emit-one-of-set j op a))
+        ;; all but one byte, UTF-8 characters included
+        ((and (= op +re-skip-charset+)
+              (eq (cs-skip-kind (svref consts a)) :byte))
+         (%jit-emit-skip j (lambda ()
+                             (emit-skip-to-byte
+                              xb (cs-skip-byte (svref consts a))
+                              (jc-labels j)))))
+        ((or (= op +re-skip-charset+) (= op +re-skip-syntax+)
+             (= op +re-skip-notsyntax+))
+         (%jit-emit-set-loop j op a))
+        (t
+         (%jit-emit-control j pc op a)))))
+
+  (defun %jit-emit-instructions (j)
+    "Emit all the instructions.  Return where the code is entered by a caller
+that has found the first string already, or -1, and the length of the string."
+    (declare (type jit-code j))
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let ((xb (jc-xb j))
+          (ops (jc-ops j)))
+      (loop with entry = -1
+            with skip-length = 0
+            for pc = 0 then (+ pc (%jit-instruction-length ops pc))
+            while (< pc (length ops))
+            do (setf (gethash pc (jc-labels j)) (xb-pos xb))
+               (when (and (jc-pf-skip j) (= pc 1))
+                 (setf entry (xb-pos xb)
+                       skip-length (jc-pf-skip j)))
+               (%jit-emit-instruction j pc)
+               (when (eql pc (jc-skip-pc j))
+                 ;; mov rdx, rsi
+                 ;; later failures go to :fail-skip, which returns -(p + 3)
+                 (xb-bytes* xb #x48 #x89 #xf2)
+                 (setf (jc-fail j) :fail-skip))
+            finally (return (values entry skip-length)))))
+
+  (defun %jit-emit-fail-plain (j)
+    "Emit what happens on a failure if the code never backtracks: the match is
+over, with the number that says where the next match may begin if the code
+skips a run."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j)))
+      (%jit-emit-return xb -1)
+      (when (jc-skip-pc j)
+        (setf (gethash :fail-skip labels) (xb-pos xb))
+        ;; lea rax, [rdx + 3] ; neg rax ; ret
+        (xb-bytes* xb #x48 #x8d #x42 #x03 #x48 #xf7 #xd8 #xc3))
+      (setf (gethash :overflow labels) (xb-pos xb))
+      (%jit-emit-return xb -2)))
+
+  (defun %jit-emit-take-frame (j fail-done fail-undo)
+    "Emit the taking of the frame on top of the stack, which ends the match
+by going to FAIL-DONE if there is none.  Go to FAIL-UNDO if the frame is to
+undo a register or a counter.  Else it is a choice, and we go on at it."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j)))
+      ;; cmp rsp, rbx ; je fail-done
+      (xb-bytes* xb #x48 #x39 #xdc)
+      (xb-jcc32 xb #x84 fail-done)
+      ;; pop r10 (tag) ; pop r11 (val1) ; pop rax (val2)
+      (xb-bytes* xb #x41 #x5a #x41 #x5b #x58)
+      ;; test r10, r10 ; jnz fail-undo
+      (xb-bytes* xb #x4d #x85 #xd2)
+      (xb-jcc32 xb #x85 fail-undo)
+      (when (jc-counting j)
+        ;; sub qword [rbx], 1 ; jz :overflow
+        (xb-bytes* xb #x48 #x83 #xab)
+        (xb-u32 xb 0)
+        (xb-u8 xb 1)
+        (xb-jcc32 xb #x84 :overflow))
+      ;; mov rsi, r11 ; jmp rax
+      (xb-bytes* xb #x4c #x89 #xde #xff #xe0)))
+
+  (defun %jit-emit-undo-frame (j fail-undo)
+    "Emit the undoing of a register or a counter from the frame that was taken,
+and then a failure again.  The code is at FAIL-UNDO."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j))
+          (fail-cnt (gensym "FC")))
+      (setf (gethash fail-undo labels) (xb-pos xb))
+      (when (plusp (jc-ncounters j))
+        ;; test r10b, 1 ; jz fail-cnt
+        (xb-bytes* xb #x41 #xf6 #xc2 #x01)
+        (xb-jcc32 xb #x84 fail-cnt))
+      ;; shr r10, 2 ; mov [r9 + r10*8], r11 ; mov [r9 + r10*8 + 8], rax
+      ;; jmp fail
+      (xb-bytes* xb #x49 #xc1 #xea #x02)
+      (xb-bytes* xb #x4f #x89 #x1c #xd1)
+      (xb-bytes* xb #x4b #x89 #x44 #xd1 #x08)
+      (xb-jmp32 xb (jc-fail j))
+      (when (plusp (jc-ncounters j))
+        (setf (gethash fail-cnt labels) (xb-pos xb))
+        ;; shr r10, 2 ; mov [rbx + r10*8], r11 ; jmp fail
+        (xb-bytes* xb #x49 #xc1 #xea #x02)
+        (xb-bytes* xb #x4e #x89 #x1c #xd3)
+        (xb-jmp32 xb (jc-fail j)))))
+
+  (defun %jit-emit-fail-backtracking (j)
+    "Emit what happens on a failure if the code backtracks.  It takes frames
+off the stack, until the stack is empty, which ends the match too.  An undo
+frame puts back a register or a counter, and a choice frame gives the position
+and the address to go on at."
+    (declare (type jit-code j))
+    (let ((xb (jc-xb j))
+          (labels (jc-labels j))
+          (fail-done (gensym "FD"))
+          (fail-undo (gensym "FU")))
+      (%jit-emit-take-frame j fail-done fail-undo)
+      (%jit-emit-undo-frame j fail-undo)
+      ;; fail-done: restore the frame and return -1
+      (setf (gethash fail-done labels) (xb-pos xb))
+      (%jit-emit-leave j)
+      (%jit-emit-return xb -1)
+      ;; :overflow: unwind the stack and return -2, which makes the VM do it
+      (setf (gethash :overflow labels) (xb-pos xb))
+      ;; mov rsp, rbx
+      (xb-bytes* xb #x48 #x89 #xdc)
+      (%jit-emit-leave j)
+      (%jit-emit-return xb -2)))
+
+  (defun %jit-install (regexp xb entry skip-length)
+    "Copy the code in XB to a new page that can be written, and then make the
+page so that it can be run but not written.  Keep its address in REGEXP, with
+ENTRY and SKIP-LENGTH if ENTRY is not -1, and free the page when REGEXP is.
+Return the address, or nil if there is no page."
+    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+    (let* ((code (xb-bytes xb))
+           (n (length code))
+           (page-size (logandc2 (+ n 4095) 4095))
+           (sap (%mmap (null-sap) page-size
+                       (logior +prot-read+ +prot-write+)
+                       (logior +map-private+ +map-anonymous+)
+                       -1 0)))
+      ;; MAP_FAILED is the address -1.
+      (when (= (sb-sys:sap-int sap) (ldb (byte 64 0) -1))
+        (return-from %jit-install nil))
+      (dotimes (i n)
+        (setf (sb-sys:sap-ref-8 sap i) (aref code i)))
+      (unless (zerop (%mprotect sap page-size
+                                (logior +prot-read+ +prot-exec+)))
+        (%munmap sap page-size)
+        (return-from %jit-install nil))
+      (setf (re-jit-sap regexp) sap
+            (re-jit-size regexp) page-size)
+      (when (>= entry 0)
+        (setf (re-jit-pf-sap regexp) (sb-sys:sap+ sap entry)
+              (re-jit-pf-skip regexp) skip-length))
+      (sb-ext:finalize regexp
+                       (lambda ()
+                         (%munmap sap page-size)))
+      sap))
+
   (defun compile-regexp-jit (regexp)
     "Make machine code for REGEXP, if it can have any, and keep its address in
 REGEXP.  The code is in a page of memory that is made so that it can be run,
@@ -938,371 +1530,17 @@ the string can start there."
     (declare (type compiled-regexp regexp)
              (sb-ext:muffle-conditions sb-ext:compiler-note))
     (multiple-value-bind (eligible has-bt) (%jit-analyze-ops regexp)
-      (unless eligible
-        (return-from compile-regexp-jit nil))
-      (let* ((xb (make-x64-buf))
-             (labels (make-hash-table :test 'eql))
-             (ops (re-ops regexp))
-             (consts (re-consts regexp))
-             (nops (length ops))
-             (delim (re-line-delim regexp))
-             (multiline (re-multiline regexp))
-             (case-fold (re-case-fold regexp))
-             (utf8 (re-utf8 regexp))
-             (groups (min (re-group-count regexp) +re-max-regnum+))
-             (ncounters (re-counter-count regexp))
-             ;; The code counts how many choices have failed, to give up
-             ;; after +JIT-MOST-FAILURES+ and let the VM take over, as the VM
-             ;; can avoid trying a choice twice.  It needs a counter for that,
-             ;; and the VM could not avoid anything with counters or with a
-             ;; back-reference, so then it does not count.
-             (backref (loop for pc = 0 then (+ pc 1 (svref *re-opcode-extras* op))
-                            while (< pc nops)
-                            for op = (re-word-op (aref ops pc))
-                              thereis (= op +re-duplicate+)))
-             (counting (and has-bt (zerop ncounters) (not backref)))
-             (cnt-bytes (* 8 (if counting 1 ncounters)))
-             (tagged-neg1 (ldb (byte 32 0) (ash -1 sb-vm:n-fixnum-tag-bits)))
-             (pf (re-prefilter regexp))
-             ;; True if the prefilter has found the string of the first
-             ;; instruction already, so that a caller may start after it.
-             (can-pf-skip (and (not has-bt)
-                               (eq (pf-kind pf) :literal)
-                               (zerop (pf-offset pf))
-                               (eq (not (null (pf-case-fold pf)))
-                                   (not (null case-fold)))
-                               (> nops 1)
-                               (= (re-word-op (aref ops 0)) +re-exactn+)
-                               (let ((lit0 (the ub8-vector
-                                                (svref consts (re-word-operand (aref ops 0)))))
-                                     (plit (the ub8-vector (pf-lit pf))))
-                                 (and (plusp (length lit0))
-                                      (= (length lit0) (length plit))
-                                      (equalp lit0 plit)
-                                      (not (find delim lit0))))))
-             (pf-entry-off -1)
-             (pf-skip-len 0)
-             (skip-pc (unless (or has-bt can-pf-skip)
-                        (%jit-fail-skip-pc ops consts nops (re-utf8 regexp) case-fold)))
-             (fail :fail)
-             (pc 0))
-        ;; If the code backtracks, rbx and r14 are saved and then used for the
-        ;; choices.  The counters are made room for on the stack.  rbx is
-        ;; where the stack of choices begins, which is where the code is
-        ;; when there is no choice.  r14 is the lowest address that the
-        ;; stack may grow to.
-        (when has-bt
-          ;; push rbx ; push r14
-          (xb-bytes* xb #x53 #x41 #x56)
-          (when (plusp cnt-bytes)
-            ;; sub rsp, cnt-bytes
-            (xb-bytes* xb #x48 #x81 #xec) (xb-u32 xb cnt-bytes))
-          ;; mov rbx, rsp ; lea r14, [rbx - +jit-bt-stack-bytes+]
-          (xb-bytes* xb #x48 #x89 #xe3)
-          (xb-bytes* xb #x4c #x8d #xb3) (xb-u32 xb (- +jit-bt-stack-bytes+))
-          (when counting
-            ;; mov qword [rbx], failures left
-            (xb-bytes* xb #x48 #xc7 #x83)
-            (xb-u32 xb 0)
-            (xb-u32 xb +jit-most-failures+))
-          ;; A group that does not take part in the match stays at -1.
-          (loop for g from 1 to groups
-                do (xb-bytes* xb #x49 #xc7 #x81) (xb-u32 xb (* 16 g)) (xb-u32 xb tagged-neg1)
-                   (xb-bytes* xb #x49 #xc7 #x81) (xb-u32 xb (+ (* 16 g) 8)) (xb-u32 xb tagged-neg1)))
-        (loop while (< pc nops)
-              for word = (aref ops pc)
-              for op = (re-word-op word)
-              for a = (re-word-operand word)
-              for step = (1+ (the fixnum (svref *re-opcode-extras* op)))
-              do (setf (gethash pc labels) (xb-pos xb))
-                 (when (and can-pf-skip (= pc 1))
-                   (setf pf-entry-off (xb-pos xb)
-                         pf-skip-len (length (the ub8-vector (pf-lit pf)))))
-                 (cond
-                   ((= op +re-no-op+))
-                   ((or (= op +re-wordbound+) (= op +re-notwordbound+)
-                        (= op +re-wordbeg+) (= op +re-wordend+))
-                    (emit-word-edge xb op utf8 labels fail))
-                   ((= op +re-duplicate+)
-                    (emit-backref xb a labels fail))
-                   ;; The end of the regexp.  Take back what the stack was
-                   ;; given, and return the position.
-                   ((= op +re-succeed+)
-                    (when has-bt
-                      ;; mov rsp, rbx
-                      (xb-bytes* xb #x48 #x89 #xdc)
-                      (when (plusp cnt-bytes)
-                        ;; add rsp, cnt-bytes
-                        (xb-bytes* xb #x48 #x81 #xc4) (xb-u32 xb cnt-bytes))
-                      ;; pop r14 ; pop rbx
-                      (xb-bytes* xb #x41 #x5e #x5b))
-                    ;; mov rax, rsi ; ret
-                    (xb-bytes* xb #x48 #x89 #xf0 #xc3))
-                   ((= op +re-exactn+)
-                    (emit-exactn xb (svref consts a) case-fold fail))
-                   ;; One character, which is one byte.
-                   ((= op +re-anychar+)
-                    (emit-check-avail xb 1 fail)
-                    (when utf8
-                      ;; movzx eax, byte [rdi+rsi] ; cmp eax, #x7f ; ja :overflow
-                      ;; a character above 127 is left to the interpreter,
-                      ;; which tells UTF-8 from what is not
-                      (xb-bytes* xb #x0f #xb6 #x04 #x37 #x83 #xf8 #x7f)
-                      (xb-jcc32 xb #x87 :overflow))
-                    ;; inc rsi
-                    (xb-bytes* xb #x48 #xff #xc6))
-                   ((= op +re-skip-anychar+)
-                    (when utf8
-                      ;; mov r10, rsi
-                      (xb-bytes* xb #x49 #x89 #xf2))
-                    ;; mov rsi, r8 (consume to stop)
-                    (xb-bytes* xb #x4c #x89 #xc6)
-                    (when utf8
-                      (emit-ascii-guard xb labels)))
-                   ((or (= op +re-charset+) (= op +re-syntaxspec+) (= op +re-notsyntaxspec+))
-                    (let ((cs (cond ((= op +re-charset+) (svref consts a))
-                                    ((= op +re-syntaxspec+) (%jit-syntax-cs a nil))
-                                    (t (%jit-syntax-cs a t)))))
-                      (emit-check-avail xb 1 fail)
-                      (emit-set-test xb op cs utf8 case-fold labels fail)
-                      (xb-bytes* xb #x48 #xff #xc6)))
-                   ;; all but one byte, UTF-8 characters included
-                   ((and (= op +re-skip-charset+)
-                         (eq (cs-skip-kind (svref consts a)) :byte))
-                    (when utf8
-                      ;; mov r10, rsi
-                      (xb-bytes* xb #x49 #x89 #xf2))
-                    (emit-skip-to-byte xb (cs-skip-byte (svref consts a)) labels)
-                    (when utf8
-                      (emit-ascii-guard xb labels)))
-                   ;; A loop over a set: test a byte, step over it, go round
-                   ;; again, and leave when a byte is not in the set.
-                   ((or (= op +re-skip-charset+) (= op +re-skip-syntax+) (= op +re-skip-notsyntax+))
-                    (let ((cs (cond ((= op +re-skip-charset+) (svref consts a))
-                                    ((= op +re-skip-syntax+) (%jit-syntax-cs a nil))
-                                    (t (%jit-syntax-cs a t))))
-                          (top (gensym "SC"))
-                          (done (gensym "SCD")))
-                      (setf (gethash top labels) (xb-pos xb))
-                      (emit-check-avail xb 1 done)
-                      (emit-set-test xb op cs utf8 case-fold labels done)
-                      (xb-bytes* xb #x48 #xff #xc6)
-                      (xb-jmp32 xb top)
-                      (setf (gethash done labels) (xb-pos xb))))
-                   ((= op +re-begbuf+)
-                    (xb-bytes* xb #x48 #x39 #xd6)
-                    (xb-jcc32 xb #x85 fail))
-                   ((= op +re-endbuf+)
-                    (xb-bytes* xb #x48 #x39 #xce)
-                    (xb-jcc32 xb #x85 fail))
-                   ((= op +re-begline+)
-                    (if (not multiline)
-                        (progn
-                          (xb-bytes* xb #x48 #x39 #xd6)
-                          (xb-jcc32 xb #x85 fail))
-                        (let ((ok (gensym "BOL")))
-                          (xb-bytes* xb #x48 #x39 #xd6)
-                          (xb-jcc32 xb #x84 ok)
-                          (xb-bytes* xb #x80 #x7c #x37 #xff delim)
-                          (xb-jcc32 xb #x85 fail)
-                          (setf (gethash ok labels) (xb-pos xb)))))
-                   ((= op +re-endline+)
-                    (if (not multiline)
-                        (progn
-                          (xb-bytes* xb #x48 #x39 #xce)
-                          (xb-jcc32 xb #x85 fail))
-                        (let ((ok (gensym "EOL")))
-                          (xb-bytes* xb #x48 #x39 #xce)
-                          (xb-jcc32 xb #x84 ok)
-                          (xb-bytes* xb #x80 #x3c #x37 delim)
-                          (xb-jcc32 xb #x85 fail)
-                          (setf (gethash ok labels) (xb-pos xb)))))
-                   ((= op +re-start-memory+)
-                    (when has-bt
-                      (emit-save-reg-undo xb a labels))
-                    (emit-store-reg xb (* 2 a)))
-                   ((= op +re-stop-memory+)
-                    (emit-store-reg xb (1+ (* 2 a))))
-                   ((= op +re-jump+)
-                    (xb-jmp32 xb (+ pc a)))
-                   ;; A choice is three words on the stack: the address to
-                   ;; go on at, the position, and a zero that marks it as
-                   ;; a choice.  The undo frames of registers and counters
-                   ;; have the same size, with other marks in the last word.
-                   ((= op +re-on-failure-jump+)
-                    ;; no choice is kept that would fail at once
-                    (let ((byte (%jit-needed-byte ops consts (+ pc a) case-fold))
-                          (no-choice (gensym "NOCHOICE")))
-                      (when byte
-                        ;; cmp rsi, rcx ; jge past
-                        (xb-bytes* xb #x48 #x39 #xce)
-                        (xb-jcc32 xb #x8d no-choice)
-                        ;; cmp byte [rdi + rsi], byte ; jne past
-                        (xb-bytes* xb #x80 #x3c #x37 byte)
-                        (xb-jcc32 xb #x85 no-choice))
-                      ;; cmp rsp, r14 ; jbe :overflow
-                      (xb-bytes* xb #x4c #x39 #xf4)
-                      (xb-jcc32 xb #x86 :overflow)
-                      ;; lea r10, [rip + target] ; push r10 ; push rsi ; push 0
-                      (xb-lea-r10-rip xb (+ pc a))
-                      (xb-bytes* xb #x41 #x52 #x56 #x6a #x00)
-                      (setf (gethash no-choice labels) (xb-pos xb))))
-                   ;; Counters are in memory at rbx.
-                   ((= op +re-counter-reset+)
-                    (emit-save-counter-undo xb a labels)
-                    ;; mov qword [rbx + 8*a], 0
-                    (xb-bytes* xb #x48 #xc7 #x83) (xb-u32 xb (* 8 a)) (xb-u32 xb 0))
-                   ((= op +re-counter-loop+)
-                    (let ((minimum (re-signed-32 (aref ops (+ pc 1))))
-                          (maximum (re-signed-32 (aref ops (+ pc 2))))
-                          (exit-pc (+ pc (re-signed-32 (aref ops (+ pc 3)))))
-                          (body-lbl (gensym "CLB"))
-                          (scan-lbl (gensym "CLS"))
-                          (next-lbl (gensym "CLN"))
-                          (push-lbl (gensym "CLP")))
-                      ;; mov r11, [rbx + 8*a]
-                      (xb-bytes* xb #x4c #x8b #x9b) (xb-u32 xb (* 8 a))
-                      ;; cmp r11, minimum ; jl body
-                      (when (plusp minimum)
-                        (xb-bytes* xb #x49 #x81 #xfb) (xb-u32 xb minimum)
-                        (xb-jcc32 xb #x8c body-lbl))
-                      ;; if max >= 0: cmp r11, maximum ; jge exit
-                      (when (>= maximum 0)
-                        (xb-bytes* xb #x49 #x81 #xfb) (xb-u32 xb maximum)
-                        (xb-jcc32 xb #x8d exit-pc))
-                      ;; Loop detection: scan the choice frames at this position for
-                      ;; (target == exit_rip).  Positions never grow with depth, so the
-                      ;; first choice at another position ends the scan.
-                      (xb-lea-rax-rip xb exit-pc)
-                      ;; mov r10, rsp
-                      (xb-bytes* xb #x49 #x89 #xe2)
-                      (setf (gethash scan-lbl labels) (xb-pos xb))
-                      ;; cmp r10, rbx ; jae push-lbl
-                      (xb-bytes* xb #x49 #x39 #xda)
-                      (xb-jcc32 xb #x83 push-lbl)
-                      ;; cmp qword [r10], 0 ; jne next-lbl
-                      (xb-bytes* xb #x49 #x83 #x3a #x00)
-                      (xb-jcc32 xb #x85 next-lbl)
-                      ;; cmp [r10 + 8], rsi ; jne push-lbl
-                      (xb-bytes* xb #x49 #x39 #x72 #x08)
-                      (xb-jcc32 xb #x85 push-lbl)
-                      ;; cmp [r10 + 16], rax ; je exit-pc
-                      (xb-bytes* xb #x49 #x39 #x42 #x10)
-                      (xb-jcc32 xb #x84 exit-pc)
-                      (setf (gethash next-lbl labels) (xb-pos xb))
-                      ;; add r10, 24 ; jmp scan-lbl
-                      (xb-bytes* xb #x49 #x83 #xc2 #x18)
-                      (xb-jmp32 xb scan-lbl)
-                      (setf (gethash push-lbl labels) (xb-pos xb))
-                      ;; Push choice (exit_rip, rsi, 0)
-                      (xb-bytes* xb #x4c #x39 #xf4)
-                      (xb-jcc32 xb #x86 :overflow)
-                      (xb-bytes* xb #x50 #x56 #x6a #x00)
-                      (setf (gethash body-lbl labels) (xb-pos xb))))
-                   ((= op +re-counter-next+)
-                    (let ((head-pc (+ pc (re-signed-32 (aref ops (+ pc 1))))))
-                      (emit-save-counter-undo xb a labels)
-                      ;; inc qword [rbx + 8*a] ; jmp head-pc
-                      (xb-bytes* xb #x48 #xff #x83) (xb-u32 xb (* 8 a))
-                      (xb-jmp32 xb head-pc))))
-                 (when (and skip-pc (= pc skip-pc))
-                   ;; mov rdx, rsi ; redirect later failures to :fail-skip => -(p + 3)
-                   (xb-bytes* xb #x48 #x89 #xf2)
-                   (setf fail :fail-skip))
-                 (incf pc step))
-        ;; What happens on a failure.  If the code never backtracks, the
-        ;; match is over.  Else the code takes frames off the stack, until
-        ;; the stack is empty, which ends the match too.  An undo frame puts
-        ;; back a register or a counter, and a choice frame gives the
-        ;; position and the address to go on at.
-        (setf (gethash :fail labels) (xb-pos xb))
-        (if (not has-bt)
-            (progn
-              ;; mov rax, -1 ; ret
-              (xb-bytes* xb #x48 #xc7 #xc0 #xff #xff #xff #xff #xc3)
-              (when skip-pc
-                (setf (gethash :fail-skip labels) (xb-pos xb))
-                ;; lea rax, [rdx + 3] ; neg rax ; ret
-                (xb-bytes* xb #x48 #x8d #x42 #x03 #x48 #xf7 #xd8 #xc3))
-              ;; :overflow: mov rax, -2 ; ret
-              (setf (gethash :overflow labels) (xb-pos xb))
-              (xb-bytes* xb #x48 #xc7 #xc0 #xfe #xff #xff #xff #xc3))
-            (let ((fail-done (gensym "FD"))
-                  (fail-undo (gensym "FU"))
-                  (fail-cnt  (gensym "FC")))
-              ;; cmp rsp, rbx ; je fail-done
-              (xb-bytes* xb #x48 #x39 #xdc)
-              (xb-jcc32 xb #x84 fail-done)
-              ;; pop r10 (tag) ; pop r11 (val1) ; pop rax (val2)
-              (xb-bytes* xb #x41 #x5a #x41 #x5b #x58)
-              ;; test r10, r10 ; jnz fail-undo
-              (xb-bytes* xb #x4d #x85 #xd2)
-              (xb-jcc32 xb #x85 fail-undo)
-              (when counting
-                ;; sub qword [rbx], 1 ; jz :overflow
-                (xb-bytes* xb #x48 #x83 #xab)
-                (xb-u32 xb 0)
-                (xb-u8 xb 1)
-                (xb-jcc32 xb #x84 :overflow))
-              ;; mov rsi, r11 ; jmp rax
-              (xb-bytes* xb #x4c #x89 #xde #xff #xe0)
-              (setf (gethash fail-undo labels) (xb-pos xb))
-              (when (plusp ncounters)
-                ;; test r10b, 1 ; jz fail-cnt
-                (xb-bytes* xb #x41 #xf6 #xc2 #x01)
-                (xb-jcc32 xb #x84 fail-cnt))
-              ;; shr r10, 2 ; mov [r9 + r10*8], r11 ; mov [r9 + r10*8 + 8], rax ; jmp fail
-              (xb-bytes* xb #x49 #xc1 #xea #x02)
-              (xb-bytes* xb #x4f #x89 #x1c #xd1)
-              (xb-bytes* xb #x4b #x89 #x44 #xd1 #x08)
-              (xb-jmp32 xb fail)
-              (when (plusp ncounters)
-                (setf (gethash fail-cnt labels) (xb-pos xb))
-                ;; shr r10, 2 ; mov [rbx + r10*8], r11 ; jmp fail
-                (xb-bytes* xb #x49 #xc1 #xea #x02)
-                (xb-bytes* xb #x4e #x89 #x1c #xd3)
-                (xb-jmp32 xb fail))
-              ;; fail-done: restore frame and return -1
-              (setf (gethash fail-done labels) (xb-pos xb))
-              (when (plusp cnt-bytes)
-                (xb-bytes* xb #x48 #x81 #xc4) (xb-u32 xb cnt-bytes))
-              (xb-bytes* xb #x41 #x5e #x5b)
-              (xb-bytes* xb #x48 #xc7 #xc0 #xff #xff #xff #xff #xc3)
-              ;; :overflow: unwind stack and return -2 (signals VM fallback)
-              (setf (gethash :overflow labels) (xb-pos xb))
-              (xb-bytes* xb #x48 #x89 #xdc)
-              (when (plusp cnt-bytes)
-                (xb-bytes* xb #x48 #x81 #xc4) (xb-u32 xb cnt-bytes))
-              (xb-bytes* xb #x41 #x5e #x5b)
-              (xb-bytes* xb #x48 #xc7 #xc0 #xfe #xff #xff #xff #xc3)))
-        (xb-patch xb labels)
-        ;; Copy the code to a new page that can be written, and then make
-        ;; the page so that it can be run but not written.
-        (let* ((code (xb-bytes xb))
-               (n (length code))
-               (page-size (logandc2 (+ n 4095) 4095))
-               (sap (%mmap (null-sap) page-size
-                           (logior +prot-read+ +prot-write+)
-                           (logior +map-private+ +map-anonymous+)
-                           -1 0)))
-          ;; MAP_FAILED is the address -1.
-          (when (= (sb-sys:sap-int sap) (ldb (byte 64 0) -1))
-            (return-from compile-regexp-jit nil))
-          (dotimes (i n)
-            (setf (sb-sys:sap-ref-8 sap i) (aref code i)))
-          (unless (zerop (%mprotect sap page-size
-                                    (logior +prot-read+ +prot-exec+)))
-            (%munmap sap page-size)
-            (return-from compile-regexp-jit nil))
-          (setf (re-jit-sap regexp) sap
-                (re-jit-size regexp) page-size)
-          (when (>= pf-entry-off 0)
-            (setf (re-jit-pf-sap regexp) (sb-sys:sap+ sap pf-entry-off)
-                  (re-jit-pf-skip regexp) pf-skip-len))
-          (sb-ext:finalize regexp
-                           (lambda ()
-                             (%munmap sap page-size)))
-          sap)))))
+      (when eligible
+        (let ((j (%make-jit-code regexp has-bt)))
+          (%jit-emit-prologue j)
+          (multiple-value-bind (entry skip-length) (%jit-emit-instructions j)
+            ;; What happens on a failure.
+            (setf (gethash :fail (jc-labels j)) (xb-pos (jc-xb j)))
+            (if has-bt
+                (%jit-emit-fail-backtracking j)
+                (%jit-emit-fail-plain j))
+            (xb-patch (jc-xb j) (jc-labels j))
+            (%jit-install regexp (jc-xb j) entry skip-length)))))))
 
 #-x86-64
 (defun compile-regexp-jit (regexp)
