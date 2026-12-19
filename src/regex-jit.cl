@@ -14,6 +14,40 @@
 ;;; You should have received a copy of the GNU General Public License
 ;;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+;;; Commentary:
+
+;;; This turns the instructions of a regexp into x86-64 machine code, so that
+;;; a match runs without the VM in regex-vm.cl.  The code is meant to give the
+;;; same answers as the VM, and where it cannot, it hands the match over to
+;;; the VM instead.
+;;;
+;;; A regexp gets code only if every one of its instructions is something we
+;;; can emit, and it is not a POSIX search, which has to try every choice for
+;;; the longest match.  There are two kinds of code.  If the regexp never has
+;;; to go back, the code is a straight run of tests, and the first test that
+;;; fails ends the match.  If it does, the code backtracks like the VM, and
+;;; keeps its choices on the machine stack.
+;;;
+;;; The code is a function that follows the System V calling convention, and
+;;; is called through a VOP, which is why it needs no foreign call.  It
+;;; keeps these in registers:
+;;;
+;;;   rdi  the address of the text        rsi  the position, which moves
+;;;   rdx  BEG                            rcx  END
+;;;   r8   STOP                           r9   the registers of the groups
+;;;
+;;; rax gets the result.  It is where the match ends, or -1 for no match, or
+;;; -(p + 3), see %MATCH-IN-SAP-RAW, or -2, which means "I could not tell,
+;;; ask the VM".  The code gives that up when the machine stack for choices
+;;; is full, when too many choices have failed, and when a byte above 127
+;;; turns up in UTF-8 text where the code would have to tell whether it is
+;;; a character.
+;;;
+;;; The code is written into a buffer, with the jumps left for later, and
+;;; put into memory that can be run when it is done.
+
+;;; Code:
+
 (in-package :cons-re)
 
 (declaim (optimize (speed 3) (safety 1)))
@@ -109,17 +143,22 @@
       (len sb-alien:unsigned-long)))
 
   (defconstant +jit-bt-stack-bytes+ 8192
-    "Maximum bytes of machine stack used for JIT backtrack frames (~341 frames).")
+    "The most bytes of machine stack that the code uses for its choices.  A
+choice takes 24, so that is about 341 of them.")
 
   (defvar *regex-jit-enabled* t
-    "When NIL, disable x86-64 regex JIT regardless of CONS_RE_NO_JIT.")
+    "When nil, no regexp gets machine code.  The environment variable
+CONS_RE_NO_JIT does the same when it is set.")
 
   (defun %regex-jit-enabled-p ()
+    "True if machine code may be made."
     (and *regex-jit-enabled*
          (let ((v (sb-ext:posix-getenv "CONS_RE_NO_JIT")))
            (not (and v (plusp (length v)))))))
 
   (defun %make-static-ascii-charset (pred negated)
+    "Return a set of the ASCII characters for which PRED is true, or of the
+others if NEGATED."
     (declare (type function pred))
     ;; The sets are 128-bit integers: their arithmetic is out of line.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -140,6 +179,12 @@
   (defparameter *jit-ascii-notspace-cs*
     (%make-static-ascii-charset (lambda (c) (space-code-p c nil)) t))
 
+  ;; The code is written to a buffer.  A jump to a label that has no position
+  ;; yet leaves four bytes to fill in, and a note of where they are and which
+  ;; label they are for.  When the code is done, XB-PATCH fills them in with
+  ;; the distance to the label.  A label is the number of an instruction in
+  ;; the regexp, or a symbol made for one place in the code, or :FAIL or
+  ;; :OVERFLOW.
   (defstruct (x64-buf (:conc-name xb-) (:copier nil))
     (bytes (make-array 256 :element-type '(unsigned-byte 8)
                            :adjustable t :fill-pointer 0)
@@ -148,9 +193,11 @@
 
   (declaim (inline xb-pos xb-u8 xb-u32 xb-u64))
   (defun xb-pos (xb)
+    "Return where in the code the next byte goes."
     (fill-pointer (xb-bytes xb)))
 
   (defun xb-u8 (xb b)
+    "Add the low byte of B to the code."
     (declare (type x64-buf xb)
              (type (signed-byte 64) b))
     (vector-push-extend (logand b #xff) (xb-bytes xb)))
@@ -159,6 +206,7 @@
     (dolist (b bs) (xb-u8 xb b)))
 
   (defun xb-u32 (xb v)
+    "Add V to the code as four bytes, the low one first."
     (declare (type x64-buf xb)
              (type (signed-byte 64) v))
     (xb-u8 xb v)
@@ -167,6 +215,7 @@
     (xb-u8 xb (ash v -24)))
 
   (defun xb-u64 (xb v)
+    "Add V to the code as eight bytes, the low one first."
     (declare (type x64-buf xb)
              (type (unsigned-byte 64) v))
     (xb-u32 xb (ldb (byte 32 0) v))
@@ -180,6 +229,7 @@
     (xb-u32 xb 0))
 
   (defun xb-jmp32 (xb label)
+    "Emit a jump to LABEL."
     (xb-u8 xb #xe9)
     (push (cons (xb-pos xb) label) (xb-fixups xb))
     (xb-u32 xb 0))
@@ -197,6 +247,8 @@
     (xb-u32 xb 0))
 
   (defun xb-patch (xb label-table)
+    "Fill in the distance to its label in each jump that was left open.
+LABEL-TABLE says where each label is."
     (declare (type x64-buf xb)
              (type hash-table label-table))
     (let ((buf (xb-bytes xb)))
@@ -212,9 +264,12 @@
                 (aref buf (+ at 2)) (logand (ash rel -16) #xff)
                 (aref buf (+ at 3)) (logand (ash rel -24) #xff))))))
 
-  ;;; Low-level emitters (rdi=sap, rsi=pos, rdx=beg, rcx=end, r8=stop, r9=regs)
+  ;;; Emitters for the instructions.  They use the registers named in the
+  ;;; header, and rax, r10 and r11 for what they need on the way.  Comments
+  ;;; in the code say what the machine instructions are.
 
   (defun emit-check-avail (xb need fail-label)
+    "Emit a jump to FAIL-LABEL if there are fewer than NEED bytes before STOP."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) need))
     (cond
@@ -230,6 +285,10 @@
        (xb-jcc32 xb #x87 fail-label))))
 
   (defun emit-exactn (xb lit case-fold fail-label)
+    "Emit the test for the string LIT at the position, then move on past it.
+Jump to FAIL-LABEL if it is not there.  Four bytes are compared at a time,
+then one.  Ignoring case, a letter is made lower case first, so LIT must
+already be lower case."
     (declare (type ub8-vector lit))
     (let ((len (length lit))
           (off 0))
@@ -436,7 +495,9 @@ of a word.  Leave a character above 127 to the interpreter in UTF-8."
       (setf (gethash ok labels) (xb-pos xb))))
 
   (defun emit-backref (xb group labels fail)
-    "Match again the bytes that GROUP holds, or jump to FAIL."
+    "Match again the bytes that GROUP holds, or jump to FAIL.  A group that has
+not matched fails.  The registers hold positions as fixnums, so they are
+shifted down first."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) group)
              (type hash-table labels))
@@ -467,7 +528,10 @@ of a word.  Leave a character above 127 to the interpreter in UTF-8."
       (setf (gethash done labels) (xb-pos xb))))
 
   (defun emit-charset-test (xb cs case-fold labels fail-label)
-    "Test byte in EAX against ASCII-only RE-CHARSET CS; jump to FAIL-LABEL on miss."
+    "Test the byte in EAX against the ASCII set CS, and jump to FAIL-LABEL if it
+is not in it.  A set that is one range takes a subtraction and a comparison.
+Else the bit of the byte is looked up in the set, which is in two 64 bit
+halves."
     (declare (type x64-buf xb)
              (type re-charset cs)
              (type hash-table labels))
@@ -556,7 +620,7 @@ Leave the match to the interpreter where the bits do not decide the byte."
     (emit-charset-test xb cs case-fold labels fail-label))
 
   (defun emit-store-reg (xb slot)
-    "Store SBCL-tagged fixnum RSI into registers[SLOT] at [r9 + 8*slot]."
+    "Store the position in rsi into the register SLOT, as a fixnum."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) slot))
     (xb-bytes* xb #x49 #x89 #xf2)
@@ -566,7 +630,9 @@ Leave the match to the interpreter where the bits do not decide the byte."
     (xb-u32 xb (* 8 slot)))
 
   (defun emit-save-reg-undo (xb regnum labels)
-    "Push register-undo frame when a backtrack choice is active (rsp < rbx)."
+    "Save the old value of the register REGNUM on the stack, so that going back
+to a choice can restore it.  Nothing is saved if there is no choice on the
+stack, which is when rsp is not below rbx."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) regnum)
              (type hash-table labels))
@@ -587,7 +653,7 @@ Leave the match to the interpreter where the bits do not decide the byte."
       (setf (gethash skip labels) (xb-pos xb))))
 
   (defun emit-save-counter-undo (xb cnum labels)
-    "Push counter-undo frame when a backtrack choice is active (rsp < rbx)."
+    "Save the old value of counter CNUM on the stack, just as for a register."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) cnum)
              (type hash-table labels))
@@ -603,7 +669,10 @@ Leave the match to the interpreter where the bits do not decide the byte."
       (setf (gethash skip labels) (xb-pos xb))))
 
   (defun %jit-analyze-ops (regexp)
-    "Return (VALUES ELIGIBLE-P HAS-BACKTRACK-P) for REGEXP."
+    "Return whether REGEXP can get machine code, and whether the code has to
+backtrack.  Every instruction has to be one that we can emit.  A string
+ignoring case has to be lower case ASCII, and a back-reference cannot ignore
+case."
     (when (or (not (%regex-jit-enabled-p))
               (re-posix regexp))
       (return-from %jit-analyze-ops (values nil nil)))
@@ -676,8 +745,12 @@ Leave the match to the interpreter where the bits do not decide the byte."
         cs)))
 
   (defun %jit-fail-skip-pc (ops consts nops utf8 case-fold)
-    "Return index of leading skip-* opcode when deterministic P = [cs]+ <disjoint>
-can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
+    "Return the index of the skip instruction of a leading run, if the regexp
+starts with a run such as [a-z]+ and what follows does not start with a byte
+of the run.
+Then a failure after the run means that no match begins anywhere in the run,
+or at the byte that ended it, so the code returns -(p + 3), for p where the
+run ended.  The caller goes on at p + 1.  Else return nil."
     (declare (type u32-vector ops)
              (type simple-vector consts)
              (type fixnum nops))
@@ -733,7 +806,8 @@ can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
                                                    (cs-bits csa)
                                                    case-fold)))))))))
                   (when (and disjoint
-                             ;; Ensure RDX (BEG) is dead from AFTER onward.
+                             ;; The code uses rdx for p from there on, so
+                             ;; nothing that comes after can look at BEG.
                              (loop for k from after below nops
                                    for step = (1+ (the fixnum (svref *re-opcode-extras*
                                                                      (re-word-op (aref ops k)))))
@@ -747,7 +821,9 @@ can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
                     skip-pc)))))))))
 
   (defun %jit-needed-byte (ops consts pc case-fold)
-    "The byte the code at PC must take first, or nil if there may be another way."
+    "Return the byte that the code at PC has to read first, or nil if it may
+begin in another way.  A choice that leads there is not worth keeping if the
+byte is not what the text has."
     (declare (type u32-vector ops)
              (type simple-vector consts)
              (type fixnum pc))
@@ -770,12 +846,17 @@ can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
                    (t (return nil)))))
 
   (defconstant +jit-most-failures+ 2000
-    "The number of failures after which the code leaves a match to the
-interpreter, which does not try a choice twice.")
+    "The number of failures after which the code leaves a match to the VM,
+which does not try a choice twice.")
 
   (defun compile-regexp-jit (regexp)
-    "Compile REGEXP bytecode to native x86-64 machine code on an RX mmap page.
-Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
+    "Make machine code for REGEXP, if it can have any, and keep its address in
+REGEXP.  The code is in a page of memory that is made so that it can be run,
+and the page is freed when REGEXP is.  Return the address, or nil.
+
+If the prefilter of REGEXP is its first string, REGEXP also gets a second
+entry that begins after that string, and its length.  A caller that has found
+the string can start there."
     (declare (type compiled-regexp regexp)
              (sb-ext:muffle-conditions sb-ext:compiler-note))
     (multiple-value-bind (eligible has-bt) (%jit-analyze-ops regexp)
@@ -792,8 +873,11 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
              (utf8 (re-utf8 regexp))
              (groups (min (re-group-count regexp) +re-max-regnum+))
              (ncounters (re-counter-count regexp))
-             ;; The counters, or else the failures left.  With counters the
-             ;; interpreter could do no better.
+             ;; The code counts how many choices have failed, to give up
+             ;; after +JIT-MOST-FAILURES+ and let the VM take over, as the VM
+             ;; can avoid trying a choice twice.  It needs a counter for that,
+             ;; and the VM could not avoid anything with counters or with a
+             ;; back-reference, so then it does not count.
              (backref (loop for pc = 0 then (+ pc 1 (svref *re-opcode-extras* op))
                             while (< pc nops)
                             for op = (re-word-op (aref ops pc))
@@ -802,7 +886,8 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
              (cnt-bytes (* 8 (if counting 1 ncounters)))
              (tagged-neg1 (ldb (byte 32 0) (ash -1 sb-vm:n-fixnum-tag-bits)))
              (pf (re-prefilter regexp))
-             ;; Eligible for prefilter-offset entry fusion (skip already-verified ops[0]).
+             ;; True if the prefilter has found the string of the first
+             ;; instruction already, so that a caller may start after it.
              (can-pf-skip (and (not has-bt)
                                (eq (pf-kind pf) :literal)
                                (zerop (pf-offset pf))
@@ -823,7 +908,11 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                         (%jit-fail-skip-pc ops consts nops (re-utf8 regexp) case-fold)))
              (fail :fail)
              (pc 0))
-        ;; Tier 2 prologue: preserve rbx/r14, allocate counter slots, set backtrack base/limit.
+        ;; If the code backtracks, rbx and r14 are saved and then used for the
+        ;; choices.  The counters are made room for on the stack.  rbx is
+        ;; where the stack of choices begins, which is where the code is
+        ;; when there is no choice.  r14 is the lowest address that the
+        ;; stack may grow to.
         (when has-bt
           ;; push rbx ; push r14
           (xb-bytes* xb #x53 #x41 #x56)
@@ -838,7 +927,7 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
             (xb-bytes* xb #x48 #xc7 #x83)
             (xb-u32 xb 0)
             (xb-u32 xb +jit-most-failures+))
-          ;; Reset group registers 1..groups to tagged -1 so unmatched branches stay -1.
+          ;; A group that does not take part in the match stays at -1.
           (loop for g from 1 to groups
                 do (xb-bytes* xb #x49 #xc7 #x81) (xb-u32 xb (* 16 g)) (xb-u32 xb tagged-neg1)
                    (xb-bytes* xb #x49 #xc7 #x81) (xb-u32 xb (+ (* 16 g) 8)) (xb-u32 xb tagged-neg1)))
@@ -858,6 +947,8 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                     (emit-word-edge xb op utf8 labels fail))
                    ((= op +re-duplicate+)
                     (emit-backref xb a labels fail))
+                   ;; The end of the regexp.  Take back what the stack was
+                   ;; given, and return the position.
                    ((= op +re-succeed+)
                     (when has-bt
                       ;; mov rsp, rbx
@@ -871,8 +962,8 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                     (xb-bytes* xb #x48 #x89 #xf0 #xc3))
                    ((= op +re-exactn+)
                     (emit-exactn xb (svref consts a) case-fold fail))
+                   ;; One character, which is one byte.
                    ((= op +re-anychar+)
-                    ;; Matches any char in [pos, stop), matching regex-vm semantics.
                     (emit-check-avail xb 1 fail)
                     (when utf8
                       ;; movzx eax, byte [rdi+rsi] ; cmp eax, #x7f ; ja :overflow
@@ -906,6 +997,8 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                     (emit-skip-to-byte xb (cs-skip-byte (svref consts a)) labels)
                     (when utf8
                       (emit-ascii-guard xb labels)))
+                   ;; A loop over a set: test a byte, step over it, go round
+                   ;; again, and leave when a byte is not in the set.
                    ((or (= op +re-skip-charset+) (= op +re-skip-syntax+) (= op +re-skip-notsyntax+))
                     (let ((cs (cond ((= op +re-skip-charset+) (svref consts a))
                                     ((= op +re-skip-syntax+) (%jit-syntax-cs a nil))
@@ -954,6 +1047,10 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                     (emit-store-reg xb (1+ (* 2 a))))
                    ((= op +re-jump+)
                     (xb-jmp32 xb (+ pc a)))
+                   ;; A choice is three words on the stack: the address to
+                   ;; go on at, the position, and a zero that marks it as
+                   ;; a choice.  The undo frames of registers and counters
+                   ;; have the same size, with other marks in the last word.
                    ((= op +re-on-failure-jump+)
                     ;; no choice is kept that would fail at once
                     (let ((byte (%jit-needed-byte ops consts (+ pc a) case-fold))
@@ -972,6 +1069,7 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                       (xb-lea-r10-rip xb (+ pc a))
                       (xb-bytes* xb #x41 #x52 #x56 #x6a #x00)
                       (setf (gethash no-choice labels) (xb-pos xb))))
+                   ;; Counters are in memory at rbx.
                    ((= op +re-counter-reset+)
                     (emit-save-counter-undo xb a labels)
                     ;; mov qword [rbx + 8*a], 0
@@ -1034,7 +1132,11 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
                    (xb-bytes* xb #x48 #x89 #xf2)
                    (setf fail :fail-skip))
                  (incf pc step))
-        ;; Fail / backtrack epilogue
+        ;; What happens on a failure.  If the code never backtracks, the
+        ;; match is over.  Else the code takes frames off the stack, until
+        ;; the stack is empty, which ends the match too.  An undo frame puts
+        ;; back a register or a counter, and a choice frame gives the
+        ;; position and the address to go on at.
         (setf (gethash :fail labels) (xb-pos xb))
         (if (not has-bt)
             (progn
@@ -1096,6 +1198,8 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
               (xb-bytes* xb #x41 #x5e #x5b)
               (xb-bytes* xb #x48 #xc7 #xc0 #xfe #xff #xff #xff #xc3)))
         (xb-patch xb labels)
+        ;; Copy the code to a new page that can be written, and then make
+        ;; the page so that it can be run but not written.
         (let* ((code (xb-bytes xb))
                (n (length code))
                (page-size (logandc2 (+ n 4095) 4095))
@@ -1124,6 +1228,7 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
 
 #-x86-64
 (defun compile-regexp-jit (regexp)
+  "There is no machine code for other processors, so REGEXP gets none."
   (declare (ignore regexp))
   nil)
 
