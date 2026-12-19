@@ -971,6 +971,46 @@ is not negated, or in the C locale a syntax class."
         (when (and (plusp folded) (not (logbitp delim folded)))
           folded)))))
 
+(defun %eol-parts (items)
+  "If ITEMS end with $, return true, the items before the string that comes
+before the $, and the codes of that string.  Else return nil."
+  (declare (type list items))
+  (let ((tail (first (last items))))
+    (when (and (consp tail)
+               (eq (first tail) :assert)
+               (member (second tail) '(:eol :eos)))
+      (let* ((rev (rest (reverse items)))
+             (count (or (position-if-not #'char-item-p rev) (length rev))))
+        (declare (type list rev))
+        (values t
+                (reverse (nthcdr count rev))
+                (reverse (mapcar #'second (subseq rev 0 count))))))))
+
+(defun %eol-prefix-run (prefix case-fold utf8 delim)
+  "If PREFIX is a run of ASCII characters of one set, as in [cs]*, [cs]+,
+[cs]{m,} or the [cs][cs]* of a basic regexp, return the bits of the set and
+the least number of characters in the run.  Else return nil."
+  (declare (type list prefix))
+  (cond ((and (null (rest prefix))
+              (eq (first (first prefix)) :repeat)
+              (>= (repeat-min (first prefix)) 0)
+              (< (repeat-max (first prefix)) 0))
+         (values (%extract-eol-prefix-bits (second (first prefix))
+                                           case-fold utf8 delim)
+                 (repeat-min (first prefix))))
+        ((and (= (length prefix) 2)
+              (eq (first (first prefix)) :set)
+              (eq (first (second prefix)) :repeat)
+              (consp (second (second prefix)))
+              (eq (first (second (second prefix))) :set)
+              (zerop (repeat-min (second prefix)))
+              (< (repeat-max (second prefix)) 0)
+              (%charset-equivalent-p (second (first prefix))
+                                     (second (second (second prefix)))))
+         (values (%extract-eol-prefix-bits (first prefix)
+                                           case-fold utf8 delim)
+                 1))))
+
 (defun build-eol-suffix (regexp line-delim)
   "Return an EOL-SUFFIX for REGEXP if it is $, a string and $, or a run of a
 set before them, as in [cs]*lit$, [cs]+$ or [cs][cs]*lit$, and has no groups.
@@ -979,70 +1019,33 @@ Else return nil."
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (declare (type compiled-regexp regexp)
            (type (unsigned-byte 8) line-delim))
-  (when (or (plusp (re-group-count regexp))
-            (re-multiline regexp))
-    (return-from build-eol-suffix nil))
-  (let ((items (ast-flat-items (re-ast regexp))))
-    (unless items
-      (return-from build-eol-suffix nil))
-    (let* ((rev (reverse items))
-           (tail (first rev)))
-      (unless (and (consp tail)
-                   (eq (first tail) :assert)
-                   (member (second tail) '(:eol :eos)))
-        (return-from build-eol-suffix nil))
-      (setf rev (rest rev))
-      (let ((lit-codes nil))
-        (loop while (and rev (char-item-p (first rev)))
-              do (push (second (pop rev)) lit-codes))
-        (let* ((case-fold (re-case-fold regexp))
-               (utf8 (re-utf8 regexp))
-               (lit (if lit-codes
-                        (make-literal lit-codes case-fold utf8)
-                        (make-array 0 :element-type '(unsigned-byte 8))))
-               (prefix (nreverse rev)))
-          (when (or (find line-delim lit)
-                    (and case-fold (some (lambda (b) (>= b 128)) lit)))
-            (return-from build-eol-suffix nil))
-          (cond
-            ((null prefix)
-             (make-eol-suffix :lit lit :case-fold case-fold
-                              :has-prefix nil :delim line-delim))
-            ;; ERE/BRE [cs]*, [cs]+, [cs]{m,}
-            ((and (null (rest prefix))
-                  (eq (first (first prefix)) :repeat)
-                  (>= (repeat-min (first prefix)) 0)
-                  (< (repeat-max (first prefix)) 0))
-             (let ((bits (%extract-eol-prefix-bits (second (first prefix))
-                                                   case-fold utf8 line-delim)))
-               (when bits
-                 (make-eol-suffix :lit lit
-                                  :case-fold case-fold
-                                  :has-prefix t
-                                  :cs-lo (ldb (byte 64 0) bits)
-                                  :cs-hi (ldb (byte 64 64) bits)
-                                  :min-prefix (repeat-min (first prefix))
-                                  :delim line-delim))))
-            ;; BRE [cs][cs]*
-            ((and (= (length prefix) 2)
-                  (eq (first (first prefix)) :set)
-                  (eq (first (second prefix)) :repeat)
-                  (consp (second (second prefix)))
-                  (eq (first (second (second prefix))) :set)
-                  (zerop (repeat-min (second prefix)))
-                  (< (repeat-max (second prefix)) 0)
-                  (%charset-equivalent-p (second (first prefix))
-                                         (second (second (second prefix)))))
-             (let ((bits (%extract-eol-prefix-bits (first prefix)
-                                                   case-fold utf8 line-delim)))
-               (when bits
-                 (make-eol-suffix :lit lit
-                                  :case-fold case-fold
-                                  :has-prefix t
-                                  :cs-lo (ldb (byte 64 0) bits)
-                                  :cs-hi (ldb (byte 64 64) bits)
-                                  :min-prefix 1
-                                  :delim line-delim))))
-            (t nil)))))))
+  (let ((items (ast-flat-items (re-ast regexp)))
+        (case-fold (re-case-fold regexp))
+        (utf8 (re-utf8 regexp)))
+    (when (and items
+               (zerop (re-group-count regexp))
+               (not (re-multiline regexp)))
+      (multiple-value-bind (found prefix codes) (%eol-parts items)
+        (let ((lit (if codes
+                       (make-literal codes case-fold utf8)
+                       (make-array 0 :element-type '(unsigned-byte 8)))))
+          (cond ((or (not found)
+                     (find line-delim lit)
+                     (and case-fold (some (lambda (b) (>= b 128)) lit)))
+                 nil)
+                ((null prefix)
+                 (make-eol-suffix :lit lit :case-fold case-fold
+                                  :has-prefix nil :delim line-delim))
+                (t
+                 (multiple-value-bind (bits min-prefix)
+                     (%eol-prefix-run prefix case-fold utf8 line-delim)
+                   (when bits
+                     (make-eol-suffix :lit lit
+                                      :case-fold case-fold
+                                      :has-prefix t
+                                      :cs-lo (ldb (byte 64 0) bits)
+                                      :cs-hi (ldb (byte 64 64) bits)
+                                      :min-prefix min-prefix
+                                      :delim line-delim))))))))))
 
 ;;; regex-prefilter.cl ends here
