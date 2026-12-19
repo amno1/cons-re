@@ -912,23 +912,16 @@ byte is not what the text has."
     (declare (type u32-vector ops)
              (type simple-vector consts)
              (type fixnum pc))
-    (loop with nops = (length ops)
-          while (< pc nops)
-          for word = (aref ops pc)
-          for op = (re-word-op word)
-          do (cond ((or (= op +re-no-op+) (= op +re-start-memory+)
-                        (= op +re-stop-memory+))
-                    (incf pc (1+ (the fixnum (svref *re-opcode-extras* op)))))
-                   ((= op +re-exactn+)
-                    (let ((lit (the ub8-vector
-                                    (svref consts (re-word-operand word)))))
-                      (return (and (plusp (length lit))
-                                   ;; a letter stands for two bytes
-                                   (not (and case-fold
-                                             (alpha-char-p
-                                              (code-char (aref lit 0)))))
-                                   (aref lit 0)))))
-                   (t (return nil)))))
+    (let* ((pc (%jit-skip-ops ops pc (length ops) t))
+           (word (and (< pc (length ops)) (aref ops pc)))
+           (lit (and word
+                     (= (re-word-op word) +re-exactn+)
+                     (the ub8-vector (svref consts (re-word-operand word))))))
+      (and lit
+           (plusp (length lit))
+           ;; a letter stands for two bytes
+           (not (and case-fold (alpha-char-p (code-char (aref lit 0)))))
+           (aref lit 0))))
 
   (defconstant +jit-most-failures+ 2000
     "The number of failures after which the code leaves a match to the VM,
