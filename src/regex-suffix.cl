@@ -73,8 +73,8 @@
     (t 0)))
 
 (defun make-suffix-check (regexp)
-  "A check for REGEXP, or nil if its matches end with no one string.  It is for
-one thread."
+  "A check for REGEXP, or nil if its matches have no string in common at the
+end.  It is for one thread."
   (declare (type compiled-regexp regexp))
   (unless (= (re-line-delim regexp) 10)
     (return-from make-suffix-check nil))
@@ -114,8 +114,8 @@ one thread."
 
 (defun %match-ending-p (dfa sap start at end)
   "Read back from AT towards START, the start of the line that ends at END.
-Return (VALUES READ MATCHED): READ is the bytes read if no match ends at AT,
-else nil with MATCHED true for a match and nil if the DFA gave up."
+Return the bytes read if no match ends at AT, else nil, and true if a match
+ends there, or nil if the DFA gave up."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start at end))
@@ -152,11 +152,11 @@ else nil with MATCHED true for a match and nil if the DFA gave up."
 
 (defun suffix-may-match-p (check sap start end)
   "Nil if the line SAP[START..END) cannot match, :YES if it does, else :MAYBE.
-CHECK is of the regexp.  A check that rules out nothing lets lines through
-unread for a while, as they would be read twice.  Ruling out even a few pays,
-if they are costly ones."
+A check that rules out nothing lets lines through unread for a while."
   (declare (type suffix-check check)
            (type fixnum start end))
+  ;; Such lines would be read twice, but ruling out even a few pays, if they
+  ;; are costly ones.
   (cond ((< (- end start) (sc-shortest check))
          nil)
         ((plusp (sc-idle check))
@@ -173,8 +173,8 @@ if they are costly ones."
              passed))))
 
 (defun %read-back-p (check sap start end)
-  "Nil if reading back shows that the line SAP[START..END) cannot match,
-:YES if it shows that it does, else :MAYBE."
+  "Nil if reading back shows the line SAP[START..END) cannot match, :YES if
+it shows it does, else :MAYBE."
   (declare (type suffix-check check)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
@@ -227,16 +227,15 @@ if they are costly ones."
     (t nil)))
 
 (defun make-ending-dfa (regexp)
-  "A DFA for LINE-END-SEARCH, or nil if a match of REGEXP can end within a
-line, or the DFA would be too large.  It is for one thread."
+  "A DFA for LINE-END-SEARCH, or nil if a match can end before the end of a
+line, or the DFA is too large.  It is for one thread."
   (declare (type compiled-regexp regexp))
   (and (%ends-line-p (re-ast regexp))
        (make-line-dfa regexp +dfa-table-size+ t)))
 
 (defun line-end-search (dfa sap start end)
-  "Return where in SAP[START..END), whose lines end with newlines but maybe the
-last, a line begins that the regexp of DFA may match, or END if none does.
-DFA is of MAKE-ENDING-DFA, and START begins a line."
+  "Where in SAP[START..END) a line begins that DFA may match, or END.  DFA is
+of MAKE-ENDING-DFA, START begins a line, and the last line may lack a newline."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
