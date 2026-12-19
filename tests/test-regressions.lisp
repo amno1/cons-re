@@ -125,5 +125,24 @@ number of lines."
 (check "backward dfa too small"
        (make-line-dfa (compile-regexp "ab+c" :dialect :ere) 20 t) nil)
 
+;; the counter loops of the JIT and of the VM agree, with and without a loop
+;; that takes nothing
+(dolist (case (quote (("(a|b){1,5000}c" 300 99)
+                    ("(a|b){1,5000}c" 5 98)
+                    ("(a*){2,5}b" 40 98)
+                    ("(a?){3,}b" 40 98)
+                    ("(a|b){2,4}c" 3 99))))
+  (destructuring-bind (pattern n last) case
+    (let ((text (let ((v (make-array (1+ n) :element-type (quote (unsigned-byte 8))
+                                             :initial-element 97)))
+                  (setf (aref v n) last)
+                  (map (quote string) (function code-char) v)))
+          (answers (quote ())))
+      (dolist (jit (quote (t nil)))
+        (let ((cons-re::*regex-jit-enabled* jit))
+          (push (forward pattern text :dialect :ere) answers)))
+      (check (format nil "counter loop ~a on ~d" pattern n)
+             (first answers) (second answers)))))
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))
