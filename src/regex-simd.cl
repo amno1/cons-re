@@ -1138,8 +1138,9 @@ one byte is searched with a single load."
 ;; LOW and HIGH are the places in order.
 
 (declaim (inline %candidate-bol %candidate-literal %lead-in-set-p
-                 %candidate-lead-forward %candidate-lead-backward
-                 %candidate-teddy))
+                 %lead-run-start %lead-literal-forward
+                 %lead-literal-backward %candidate-lead-forward
+                 %candidate-lead-backward %candidate-teddy))
 
 (defun %candidate-bol (regexp sap from limit beg end forward)
   "The next place that begins a line, or -1, for a prefilter that is ^."
@@ -1183,13 +1184,56 @@ one byte is searched with a single load."
                           (pf-rare-a pf) (pf-rare-b pf) (pf-case-fold pf)))))
           (if (< found 0) -1 (the fixnum (- found offset)))))))
 
-(defun %lead-in-set-p (byte lo64 hi64)
-  "True if BYTE is in the set of ASCII bytes with the bits LO64 and HI64."
-  (declare (type (unsigned-byte 8) byte)
-           (type (unsigned-byte 64) lo64 hi64))
-  (cond ((< byte 64) (logbitp byte lo64))
-        ((< byte 128) (logbitp (- byte 64) hi64))
+(defun %lead-in-set-p (pf byte)
+  "True if BYTE is in the set of ASCII bytes that PF has before its string."
+  (declare (type re-prefilter pf)
+           (type (unsigned-byte 8) byte))
+  (cond ((< byte 64) (logbitp byte (pf-lead-lo pf)))
+        ((< byte 128) (logbitp (- byte 64) (pf-lead-hi pf)))
         (t nil)))
+
+(defun %lead-run-start (pf sap pos floor)
+  "Where the run of bytes of the set before POS begins.  It is not before
+FLOOR."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum pos floor))
+  (loop while (and (> pos floor)
+                   (%lead-in-set-p pf (sb-sys:sap-ref-8 sap (1- pos))))
+        do (decf pos))
+  pos)
+
+(defun %lead-literal-forward (pf sap from to)
+  "The place of the string of PF in SAP[FROM..TO), or -1."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum from to))
+  (let* ((literal (the ub8-vector (pf-lit pf)))
+         (b0 (aref literal 0)))
+    (cond ((/= (length literal) 1)
+           (simd-find-literal-sap-forward
+            sap from to literal (pf-rare-a pf) (pf-rare-b pf)
+            (pf-case-fold pf)))
+          ((and (pf-case-fold pf) (<= 97 b0 122))
+           (simd-find-bytes2-u8-sap-forward sap from to b0 (- b0 32)))
+          (t
+           (simd-find-u8-sap-forward sap from to b0)))))
+
+(defun %lead-literal-backward (pf sap from to)
+  "The last place of the string of PF in SAP[FROM..TO), or -1."
+  (declare (type re-prefilter pf)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum from to))
+  (let* ((literal (the ub8-vector (pf-lit pf)))
+         (b0 (aref literal 0)))
+    (cond ((/= (length literal) 1)
+           (simd-find-literal-sap-backward
+            sap from to literal (pf-rare-a pf) (pf-rare-b pf)
+            (pf-case-fold pf)))
+          ((and (pf-case-fold pf) (<= 97 b0 122))
+           (simd-find-bytes2-u8-sap-backward sap from to b0 (- b0 32)))
+          (t
+           (simd-find-u8-sap-backward sap from to b0)))))
 
 (defun %candidate-lead-forward (pf sap low high stop)
   "The next start of a run of a set before a string, or -1, going forward.
@@ -1198,44 +1242,21 @@ The string is looked for, and the run is followed back from it."
            (type sb-sys:system-area-pointer sap)
            (type fixnum low high stop)
            (optimize (speed 3) (safety 0)))
-  (let* ((literal (the ub8-vector (pf-lit pf)))
-         (lit-len (length literal))
-         (lead-min (pf-lead-min pf))
-         (lo64 (pf-lead-lo pf))
-         (hi64 (pf-lead-hi pf))
-         (cf (pf-case-fold pf))
-         (b0 (aref literal 0))
-         (rare-a (pf-rare-a pf))
-         (rare-b (pf-rare-b pf)))
-    (declare (type ub8-vector literal)
-             (type fixnum lit-len lead-min rare-a rare-b)
-             (type (unsigned-byte 64) lo64 hi64)
-             (type (unsigned-byte 8) b0))
-    (loop with lit-scan of-type fixnum = (+ low lead-min)
-          with lit-end of-type fixnum = (- (+ stop 1) lit-len)
-          while (< lit-scan lit-end)
-          for lpos of-type fixnum
-            = (if (= lit-len 1)
-                  (if (and cf (<= 97 b0 122))
-                      (simd-find-bytes2-u8-sap-forward
-                       sap lit-scan lit-end b0 (- b0 32))
-                      (simd-find-u8-sap-forward
-                       sap lit-scan lit-end b0))
-                  (simd-find-literal-sap-forward
-                   sap lit-scan lit-end literal rare-a rare-b cf))
+  (let ((lead-min (pf-lead-min pf))
+        (lit-end (- (+ stop 1) (length (the ub8-vector (pf-lit pf))))))
+    (declare (type fixnum lead-min lit-end))
+    (loop with scan of-type fixnum = (+ low lead-min)
+          while (< scan lit-end)
+          for lpos of-type fixnum = (%lead-literal-forward pf sap scan lit-end)
           do (when (< lpos 0)
                (return -1))
-             (let ((s lpos))
-               (declare (type fixnum s))
-               (loop while (and (> s low)
-                                (%lead-in-set-p
-                                 (sb-sys:sap-ref-8 sap (1- s)) lo64 hi64))
-                     do (decf s))
-               (when (> s high)
+             (let ((start (%lead-run-start pf sap lpos low)))
+               (declare (type fixnum start))
+               (when (> start high)
                  (return -1))
-               (when (>= (- lpos s) lead-min)
-                 (return s))
-               (setf lit-scan (1+ lpos)))
+               (when (>= (- lpos start) lead-min)
+                 (return start))
+               (setf scan (1+ lpos)))
           finally (return -1))))
 
 (defun %candidate-lead-backward (pf sap low high beg stop)
@@ -1244,47 +1265,23 @@ The string is looked for, and the run is followed back from it."
            (type sb-sys:system-area-pointer sap)
            (type fixnum low high beg stop)
            (optimize (speed 3) (safety 0)))
-  (let* ((literal (the ub8-vector (pf-lit pf)))
-         (lit-len (length literal))
-         (lead-min (pf-lead-min pf))
-         (lo64 (pf-lead-lo pf))
-         (hi64 (pf-lead-hi pf))
-         (cf (pf-case-fold pf))
-         (b0 (aref literal 0))
-         (rare-a (pf-rare-a pf))
-         (rare-b (pf-rare-b pf)))
-    (declare (type ub8-vector literal)
-             (type fixnum lit-len lead-min rare-a rare-b)
-             (type (unsigned-byte 64) lo64 hi64)
-             (type (unsigned-byte 8) b0))
-    (let ((lit-floor (+ low lead-min))
-          (lit-end (- (+ stop 1) lit-len)))
-      (declare (type fixnum lit-floor lit-end))
-      (loop while (> lit-end lit-floor)
-            for lpos of-type fixnum
-              = (if (= lit-len 1)
-                    (if (and cf (<= 97 b0 122))
-                        (simd-find-bytes2-u8-sap-backward
-                         sap lit-floor lit-end b0 (- b0 32))
-                        (simd-find-u8-sap-backward
-                         sap lit-floor lit-end b0))
-                    (simd-find-literal-sap-backward
-                     sap lit-floor lit-end literal rare-a rare-b cf))
-            do (when (< lpos 0)
-                 (return -1))
-               (let ((s lpos))
-                 (declare (type fixnum s))
-                 (loop while (and (> s beg)
-                                  (%lead-in-set-p
-                                   (sb-sys:sap-ref-8 sap (1- s)) lo64 hi64))
-                       do (decf s))
-                 ;; the last start in the run that is also in [LOW, HIGH]
-                 (let ((start (min high (- lpos lead-min))))
-                   (declare (type fixnum start))
-                   (when (and (>= start low) (>= start s))
-                     (return start)))
-                 (setf lit-end lpos))
-            finally (return -1)))))
+  (let ((lead-min (pf-lead-min pf))
+        (lit-end (- (+ stop 1) (length (the ub8-vector (pf-lit pf))))))
+    (declare (type fixnum lead-min lit-end))
+    (loop with lit-floor of-type fixnum = (+ low lead-min)
+          while (> lit-end lit-floor)
+          for lpos of-type fixnum
+            = (%lead-literal-backward pf sap lit-floor lit-end)
+          do (when (< lpos 0)
+               (return -1))
+             ;; the last start in the run that is also in [LOW, HIGH]
+             (let ((run-start (%lead-run-start pf sap lpos beg))
+                   (start (min high (- lpos lead-min))))
+               (declare (type fixnum run-start start))
+               (when (and (>= start low) (>= start run-start))
+                 (return start)))
+             (setf lit-end lpos)
+          finally (return -1))))
 
 (defun %candidate-teddy (pf sap low high stop forward)
   "The next place of one of many strings, or -1."
