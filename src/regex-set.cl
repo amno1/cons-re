@@ -152,18 +152,18 @@ none, one is a newline, or case is ignored and one is not ASCII."
   (declare (type set-tree tree)
            (type set-index state)
            (type (unsigned-byte 8) class))
-  (let ((child (tree-child tree))
-        (sibling (tree-sibling tree)))
-    (loop for at of-type set-index = (aref child state) then (aref sibling at)
-          until (zerop at)
-          when (= (aref (tree-class tree) at) class)
-            do (return-from %tree-child at))
-    (let ((new (tree-count tree)))
-      (setf (aref (tree-class tree) new) class
-            (aref sibling new) (aref child state)
-            (aref child state) new
-            (tree-count tree) (1+ new))
-      new)))
+  (loop with child = (tree-child tree)
+        with sibling = (tree-sibling tree)
+        for at of-type set-index = (aref child state) then (aref sibling at)
+        until (zerop at)
+        when (= (aref (tree-class tree) at) class)
+          do (return at)
+        finally (let ((new (tree-count tree)))
+                  (setf (aref (tree-class tree) new) class
+                        (aref sibling new) (aref child state)
+                        (aref child state) new
+                        (tree-count tree) (1+ new))
+                  (return new))))
 
 (defun %make-tree (strings classes size)
   "The tree of STRINGS, which has at most SIZE states."
@@ -239,10 +239,10 @@ numbered anew so that the children of each state follow one another."
   "By class, the child of the root in the tree of START and EDGES, or 0."
   (declare (type set-vector start)
            (type set-octets edges))
-  (let ((root (%words 256)))
-    (loop for child of-type set-index from (aref start 0) below (aref start 1)
-          do (setf (aref root (aref edges child)) child))
-    root))
+  (loop with root = (%words 256)
+        for child of-type set-index from (aref start 0) below (aref start 1)
+        do (setf (aref root (aref edges child)) child)
+        finally (return root)))
 
 (defun %next-state (links state class)
   "The state after STATE, which may be none, on CLASS."
@@ -264,22 +264,22 @@ numbered anew so that the children of each state follow one another."
   "Set the failure state and match length of the children of STATE, DEPTH deep."
   (declare (type set-links links)
            (type set-index state depth))
-  (let ((fail (links-fail links))
-        (lengths (links-lengths links))
-        (count (links-count links)))
-    (loop for child of-type set-index
-            from (aref (links-start links) state)
-              below (aref (links-start links) (1+ state))
-          do (cond ((= (sbit (links-ends links) child) 1)
-                    ;; nothing that begins later may be taken now
-                    (setf (aref fail child) count
-                          (aref lengths child) depth))
-                   ((plusp state)
-                    (let ((next (%next-state links (aref fail state)
-                                             (aref (links-edges links) child))))
-                      (setf (aref fail child) next
-                            (aref lengths child)
-                            (if (< next count) (aref lengths next) 0))))))))
+  (loop with fail = (links-fail links)
+        with lengths = (links-lengths links)
+        with count = (links-count links)
+        for child of-type set-index
+          from (aref (links-start links) state)
+            below (aref (links-start links) (1+ state))
+        do (cond ((= (sbit (links-ends links) child) 1)
+                  ;; nothing that begins later may be taken now
+                  (setf (aref fail child) count
+                        (aref lengths child) depth))
+                 ((plusp state)
+                  (let ((next (%next-state links (aref fail state)
+                                           (aref (links-edges links) child))))
+                    (setf (aref fail child) next
+                          (aref lengths child)
+                          (if (< next count) (aref lengths next) 0)))))))
 
 (defun %link (tree)
   "The links of the states of TREE."
@@ -545,17 +545,17 @@ place and transition that leave the rows, or END and the state there."
            (type fixnum at end)
            (type set-entry state))
   ;; no calls here, so that all of it stays in registers
-  (let ((classes (set-classes set))
-        (table (set-table set))
-        (rows-end (set-rows-end set)))
-    (loop while (< at end)
-          do (setf state (aref table (+ state
-                                        (aref classes
-                                              (sb-sys:sap-ref-8 sap at)))))
-             (when (>= state rows-end)
-               (return))
-             (incf at))
-    (values at state)))
+  (loop with classes = (set-classes set)
+        with table = (set-table set)
+        with rows-end = (set-rows-end set)
+        while (< at end)
+        do (setf state (aref table (+ state
+                                      (aref classes
+                                            (sb-sys:sap-ref-8 sap at)))))
+           (when (>= state rows-end)
+             (return (values at state)))
+           (incf at)
+        finally (return (values at state))))
 
 (declaim (inline %listed))
 (defun %listed (table state class)
@@ -587,9 +587,9 @@ place and transition that leave the rows, or END and the state there."
   (declare (type string-set set)
            (type set-index state)
            (type (unsigned-byte 8) class))
-  (let ((table (set-table set))
-        (rows-end (set-rows-end set)))
-    (loop
+  (loop
+    with table = (set-table set)
+    with rows-end = (set-rows-end set) do
       (let ((entry (%listed table state class)))
         (when entry
           (return entry)))
@@ -598,7 +598,7 @@ place and transition that leave the rows, or END and the state there."
           (return next))
         (when (< next rows-end)
           (return (aref table (+ next class))))
-        (setf state next)))))
+        (setf state next))))
 
 (defun %advance (set sap at end state)
   "Read on from AT in STATE until a transition accepts or is dead.  Return
@@ -808,23 +808,21 @@ accept, in a span much longer than the longest string."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
-  (let ((kind (pf-kind (set-first set)))
-        (bytes (pf-lit (set-first set)))
-        (at start)
-        (state 0))
-    (declare (type fixnum at)
-             (type set-entry state))
-    (loop while (< at end)
-          do (when (zerop state)
-               (setf at (run-sap-byte-prefilter kind bytes sap at end t))
-               (when (< at 0)
-                 (return-from %first-search end)))
-             (setf state (%step set state (aref (set-classes set)
-                                                (sb-sys:sap-ref-8 sap at))))
-             (when (>= state +set-accept+)
-               (return-from %first-search at))
-             (incf at))
-    end))
+  (loop with kind = (pf-kind (set-first set))
+        with bytes = (pf-lit (set-first set))
+        with at of-type fixnum = start
+        with state of-type set-entry = 0
+        while (< at end)
+        do (when (zerop state)
+             (setf at (run-sap-byte-prefilter kind bytes sap at end t))
+             (when (< at 0)
+               (return end)))
+           (setf state (%step set state (aref (set-classes set)
+                                              (sb-sys:sap-ref-8 sap at))))
+           (when (>= state +set-accept+)
+             (return at))
+           (incf at)
+        finally (return end)))
 
 (defun string-set-search (set sap start end)
   "Where a byte of an early string of SET in SAP[START..END) is: no string ends
@@ -859,23 +857,21 @@ or -1."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum at limit))
-  (let ((classes (set-classes set))
-        (state 0)
-        (found -1))
-    (declare (type set-index state)
-             (type fixnum found))
-    (loop for i of-type fixnum from at below limit
-          for class of-type (unsigned-byte 8)
-            = (aref classes (sb-sys:sap-ref-8 sap i))
-          do (setf state (if (= i at)
-                             (aref (set-root set) class)
-                             (%child-of (set-start set) (set-edges set)
-                                        state class)))
-             (when (zerop state)
-               (return))
-             (when (= (sbit (set-ends set) state) 1)
-               (setf found (1+ i))))
-    found))
+  (loop with classes = (set-classes set)
+        with state of-type set-index = 0
+        with found of-type fixnum = -1
+        for i of-type fixnum from at below limit
+        for class of-type (unsigned-byte 8)
+          = (aref classes (sb-sys:sap-ref-8 sap i))
+        do (setf state (if (= i at)
+                           (aref (set-root set) class)
+                           (%child-of (set-start set) (set-edges set)
+                                      state class)))
+           (when (zerop state)
+             (return found))
+           (when (= (sbit (set-ends set) state) 1)
+             (setf found (1+ i)))
+        finally (return found)))
 
 (defun %scanned-next (set sap from end)
   "As STRING-SET-NEXT, for a set with a scanner."
@@ -892,22 +888,18 @@ or -1."
   (declare (type string-set set)
            (type sb-sys:system-area-pointer sap)
            (type fixnum from end))
-  (let ((at from)
-        (state 0)
-        (begins -1)
-        (ends -1))
-    (declare (type fixnum at begins ends)
-             (type set-entry state))
-    (loop
-      (multiple-value-setq (at state) (%advance set sap at end state))
-      (when (or (>= at end) (= state +set-dead+))
-        (return))
-      (setf state (logand state +set-dead+))
-      (setf ends (1+ at)
-            begins (- ends (%length-at set state)))
-      (incf at))
-    (unless (< begins 0)
-      (values begins ends))))
+  (loop with at of-type fixnum = from
+        with state of-type set-entry = 0
+        with begins of-type fixnum = -1
+        with ends of-type fixnum = -1
+        do (multiple-value-setq (at state) (%advance set sap at end state))
+           (when (or (>= at end) (= state +set-dead+))
+             (return (unless (< begins 0)
+                       (values begins ends))))
+           (setf state (logand state +set-dead+))
+           (setf ends (1+ at)
+                 begins (- ends (%length-at set state)))
+           (incf at)))
 
 (defun string-set-next (set sap from end)
   "Where the leftmost string of SET in SAP[FROM..END) begins, and the longest
