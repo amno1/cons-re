@@ -145,7 +145,8 @@ number of extra words of an opcode."
   "The classes numbered below this have tables.")
 
 (defun %wide-class-search (code class)
-  "True if the character CODE, not ASCII, is in CLASS, by binary search."
+  "True if the character CODE is in CLASS, by binary search.  CODE must not be
+ASCII."
   (declare (type (unsigned-byte 21) code)
            (type (integer 0 11) class))
   ;; LOW ends as the number of bounds at or below CODE
@@ -181,7 +182,7 @@ before it is stored, so threads asking at once only repeat the work.")
 
 (declaim (inline wide-class-p))
 (defun wide-class-p (code class)
-  "True if the character CODE, not ASCII, is in CLASS."
+  "True if the character CODE is in CLASS.  CODE must not be ASCII."
   (declare (type (unsigned-byte 21) code)
            (type (integer 0 11) class))
   (if (< code 65536)
@@ -271,8 +272,8 @@ before it is stored, so threads asking at once only repeat the work.")
         (t code)))
 
 (defparameter +fold-twins+ '((115 . #x17F) (105 . #x131))
-  "Pairs of an ASCII letter and the non-ASCII letter that matches it when
-ignoring case.")
+  "Pairs of an ASCII letter and a non-ASCII letter that matches that ASCII
+letter when ignoring case: s and the long s, and i and the dotless i.")
 
 (defun unfold-ascii-codes (code)
   "Return the ASCII codes that match CODE when ignoring case."
