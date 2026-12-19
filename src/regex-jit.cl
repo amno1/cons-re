@@ -284,67 +284,89 @@ LABEL-TABLE says where each label is."
        (xb-bytes* xb #x4d #x39 #xc2)
        (xb-jcc32 xb #x87 fail-label))))
 
+  (defun emit-memory-operand (xb reg offset)
+    "Emit the operand that names the byte at [rdi + rsi + OFFSET].  REG is the
+register field of the instruction, or its opcode extension."
+    (declare (type x64-buf xb)
+             (type (integer 0 7) reg)
+             (type fixnum offset))
+    (cond ((zerop offset)
+           (xb-bytes* xb (logior (ash reg 3) #x04) #x37))
+          (t
+           (xb-bytes* xb (logior #x80 (ash reg 3) #x04) #x37)
+           (xb-u32 xb offset))))
+
+  (defun emit-compare-bytes (xb offset size value fail-label)
+    "Emit a jump to FAIL-LABEL unless the SIZE bytes at the position plus OFFSET
+are VALUE.  SIZE is 1 or 4."
+    (declare (type x64-buf xb)
+             (type fixnum offset)
+             (type (member 1 4) size))
+    ;; cmp byte [rdi + rsi + offset], value  or  cmp dword [...], value
+    (xb-u8 xb (if (= size 1) #x80 #x81))
+    (emit-memory-operand xb 7 offset)
+    (if (= size 1)
+        (xb-u8 xb value)
+        (xb-u32 xb value))
+    ;; jne fail
+    (xb-jcc32 xb #x85 fail-label))
+
+  (defun emit-compare-lower-case (xb offset byte fail-label)
+    "Emit a jump to FAIL-LABEL unless the byte at the position plus OFFSET is
+the lower case letter BYTE or its upper case."
+    (declare (type x64-buf xb)
+             (type fixnum offset))
+    ;; movzx eax, byte [rdi + rsi + offset] ; or al, 32 ; cmp al, byte
+    (xb-bytes* xb #x0f #xb6)
+    (emit-memory-operand xb 0 offset)
+    (xb-bytes* xb #x0c #x20 #x3c byte)
+    ;; jne fail
+    (xb-jcc32 xb #x85 fail-label))
+
+  (defun emit-advance (xb count)
+    "Emit the move of the position on by COUNT bytes."
+    (declare (type x64-buf xb)
+             (type fixnum count))
+    (cond ((= count 1)
+           ;; inc rsi
+           (xb-bytes* xb #x48 #xff #xc6))
+          ((< count 128)
+           ;; add rsi, count
+           (xb-bytes* xb #x48 #x83 #xc6 count))
+          (t
+           (xb-bytes* xb #x48 #x81 #xc6)
+           (xb-u32 xb count))))
+
+  (defun %dword-at (lit offset)
+    "Return the four bytes of LIT from OFFSET as one number, the first lowest."
+    (declare (type ub8-vector lit)
+             (type fixnum offset))
+    (loop with value of-type (unsigned-byte 32) = 0
+          for i from 3 downto 0
+          do (setf value (logior (ash value 8) (aref lit (+ offset i))))
+          finally (return value)))
+
   (defun emit-exactn (xb lit case-fold fail-label)
     "Emit the test for the string LIT at the position, then move on past it.
 Jump to FAIL-LABEL if it is not there.  Four bytes are compared at a time,
 then one.  Ignoring case, a letter is made lower case first, so LIT must
-already be lower case."
-    (declare (type ub8-vector lit))
-    (let ((len (length lit))
-          (off 0))
-      (when (zerop len)
-        (return-from emit-exactn nil))
-      (emit-check-avail xb len fail-label)
-      (if (not case-fold)
-          (progn
-            (loop while (<= (+ off 4) len)
-                  for imm = (logior (aref lit off)
-                                    (ash (aref lit (+ off 1)) 8)
-                                    (ash (aref lit (+ off 2)) 16)
-                                    (ash (aref lit (+ off 3)) 24))
-                  do (if (zerop off)
-                         (xb-bytes* xb #x81 #x3c #x37)
-                         (progn
-                           (xb-bytes* xb #x81 #xbc #x37)
-                           (xb-u32 xb off)))
-                     (xb-u32 xb imm)
-                     (xb-jcc32 xb #x85 fail-label)
-                     (incf off 4))
-            (loop while (< off len)
-                  do (if (zerop off)
-                         (xb-bytes* xb #x80 #x3c #x37 (aref lit off))
-                         (progn
-                           (xb-bytes* xb #x80 #xbc #x37)
-                           (xb-u32 xb off)
-                           (xb-u8 xb (aref lit off))))
-                     (xb-jcc32 xb #x85 fail-label)
-                     (incf off)))
-          (loop while (< off len)
-                for b = (aref lit off)
-                do (if (<= 97 b 122)
-                       (progn
-                         ;; movzx eax, byte [rdi + rsi + off] ; or al, 32 ; cmp al, b ; jne fail
-                         (if (zerop off)
-                             (xb-bytes* xb #x0f #xb6 #x04 #x37)
-                             (progn
-                               (xb-bytes* xb #x0f #xb6 #x84 #x37)
-                               (xb-u32 xb off)))
-                         (xb-bytes* xb #x0c #x20 #x3c b)
-                         (xb-jcc32 xb #x85 fail-label))
-                       (progn
-                         (if (zerop off)
-                             (xb-bytes* xb #x80 #x3c #x37 b)
-                             (progn
-                               (xb-bytes* xb #x80 #xbc #x37)
-                               (xb-u32 xb off)
-                               (xb-u8 xb b)))
-                         (xb-jcc32 xb #x85 fail-label)))
-                   (incf off)))
-      ;; add rsi, len
-      (cond
-        ((= len 1) (xb-bytes* xb #x48 #xff #xc6))
-        ((< len 128) (xb-bytes* xb #x48 #x83 #xc6 len))
-        (t (xb-bytes* xb #x48 #x81 #xc6) (xb-u32 xb len)))))
+already be lower case, and then the bytes are compared one at a time."
+    (declare (type x64-buf xb)
+             (type ub8-vector lit))
+    (let* ((length (length lit))
+           ;; where the bytes to compare one at a time begin
+           (single (if case-fold 0 (* 4 (floor length 4)))))
+      (unless (zerop length)
+        (emit-check-avail xb length fail-label)
+        (loop for offset from 0 below single by 4
+              do (emit-compare-bytes xb offset 4 (%dword-at lit offset)
+                                     fail-label))
+        (loop for offset from single below length
+              for byte = (aref lit offset)
+              do (if (and case-fold (<= 97 byte 122))
+                     (emit-compare-lower-case xb offset byte fail-label)
+                     (emit-compare-bytes xb offset 1 byte fail-label)))
+        (emit-advance xb length))))
 
   (defun emit-skip-to-byte (xb byte labels)
     "Move RSI to the first BYTE at or after it, or to R8, sixteen at a time.
