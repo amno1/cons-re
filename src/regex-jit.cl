@@ -886,17 +886,17 @@ run ended.  The caller goes on at p + 1.  Else return nil."
              (type fixnum nops))
     ;; The sets are 128-bit integers: their arithmetic is out of line.
     (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let ((pc (%jit-skip-ops ops 0 nops nil)))
-      (when (< (+ pc 2) nops)
-        (let ((cs (%jit-leading-set ops pc consts utf8)))
-          (when cs
-            (let ((after (%jit-skip-ops ops (+ pc 2) nops t)))
-              (when (and (< after nops)
-                         (%jit-starts-outside-p
-                          ops after consts utf8
-                          (%fold-ascii-bits (cs-bits cs) case-fold) case-fold)
-                         (%jit-beg-unused-p ops after nops))
-                (1+ pc))))))))
+    (let* ((pc (%jit-skip-ops ops 0 nops nil))
+           (cs (and (< (+ pc 2) nops)
+                    (%jit-leading-set ops pc consts utf8)))
+           (after (%jit-skip-ops ops (+ pc 2) nops t)))
+      (and cs
+           (< after nops)
+           (%jit-starts-outside-p ops after consts utf8
+                                  (%fold-ascii-bits (cs-bits cs) case-fold)
+                                  case-fold)
+           (%jit-beg-unused-p ops after nops)
+           (1+ pc))))
 
   (defun %jit-needed-byte (ops consts pc case-fold)
     "Return the byte that the code at PC has to read first, or nil if it may
