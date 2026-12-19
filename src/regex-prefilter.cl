@@ -380,7 +380,7 @@ to the eight buckets in turn, or in runs of neighbours if RUNS."
                                 'ub8-vector)))
             ((<= count +re-ascii-lut-limit+)
              (multiple-value-bind (low high) (build-nibble-luts set)
-               (made :kind :ascii-lut :lut-lo low :lut-hi high
+               (made :kind :ascii-lut
                      :lut-wide (widen-nibble-luts low high))))
             (t
              (made :kind :none))))))

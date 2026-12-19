@@ -93,13 +93,6 @@ number of extra words of an opcode."
 (defconstant +swhitespace+ 0)
 (defconstant +sword+ 2)
 
-(declaim (inline syntax-spec-code))
-(defun syntax-spec-code (letter)
-  (case letter
-    ((#\- #\Space) +swhitespace+)
-    (#\w +sword+)
-    (t nil)))
-
 (declaim (inline re-word re-word-op re-word-operand re-signed-32))
 (defun re-word (op operand)
   "Return the instruction word for the opcode OP with the operand OPERAND."
@@ -316,8 +309,6 @@ before it is stored, so threads asking at once only repeat the work.")
   (lead-lo 0 :type (unsigned-byte 64))
   (lead-hi 0 :type (unsigned-byte 64))
   (lead-min 0 :type fixnum)
-  (lut-lo nil)
-  (lut-hi nil)
   (lut-wide nil)
   ;; Teddy multi-literal nibble tables (128 bytes each: lo x4, hi x4)
   (teddy-wide0 nil :type (or null (simple-array (unsigned-byte 8) (128))))
