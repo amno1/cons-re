@@ -260,7 +260,7 @@
 ;;; Literals
 
 (defun fold-codes (codes case-fold &optional (utf8 t))
-  "Return character CODES folded to lowercase when CASE-FOLD is true."
+  "Return character CODES in lower case, if ignoring case."
   (if case-fold
       (mapcar (lambda (code) (fold-code code t utf8)) codes)
       codes))

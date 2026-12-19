@@ -109,7 +109,7 @@
 
 (defun %set-literal (codes case-fold utf8)
   "The bytes of CODES, or nil if they cannot be one of a set: if there are
-none, one is a newline, or CASE-FOLD is set and one is not ASCII."
+none, one is a newline, or case is ignored and one is not ASCII."
   (when (and codes
              (not (member 10 codes))
              (or (not case-fold)

@@ -93,7 +93,7 @@ character that is not ASCII."
         one)))
 
 (defun %folds (nfa code)
-  "The ASCII codes that CODE stands for, given the case folding of NFA."
+  "The ASCII codes that CODE stands for, given whether NFA ignores case."
   (declare (type (integer 0 127) code))
   (if (nfa-case-fold nfa)
       (list code (char-code (char-upcase (code-char code)))
@@ -272,8 +272,8 @@ WANTED is nil, then NEXT."
 
 (defun build-nfa (ast case-fold utf8 &optional backward)
   "The automaton of the parsed regexp AST, and its first state, or nil if it
-would be too large.  CASE-FOLD and UTF8 are as the regexp was compiled.  The
-automaton reads from right to left if BACKWARD."
+would be too large.  Ignoring case and UTF8 are as the regexp was compiled.
+The automaton reads from right to left if BACKWARD."
   (catch 'too-large
     (let ((nfa (make-nfa :case-fold (and case-fold t) :utf8 (and utf8 t)
                          :backward (and backward t))))

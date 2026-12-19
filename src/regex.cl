@@ -257,7 +257,7 @@ before it is stored, so threads asking at once only repeat the work.")
 
 (declaim (inline fold-code))
 (defun fold-code (code case-fold &optional (utf8-p t))
-  "Return CODE folded to lower case when CASE-FOLD is true."
+  "Return CODE in lower case, if ignoring case."
   (declare (type fixnum code))
   (cond ((not case-fold) code)
         ((< code 128) (aref +ascii-fold-table+ code))
@@ -272,10 +272,11 @@ before it is stored, so threads asking at once only repeat the work.")
         (t code)))
 
 (defparameter +fold-twins+ '((115 . #x17F) (105 . #x131))
-  "Pairs of an ASCII letter and the non-ASCII letter that folds to it.")
+  "Pairs of an ASCII letter and the non-ASCII letter that matches it when
+ignoring case.")
 
 (defun unfold-ascii-codes (code)
-  "Return all ASCII character codes that fold to CODE."
+  "Return the ASCII codes that match CODE when ignoring case."
   (declare (type fixnum code))
   (cond ((<= 97 code 122) (list (- code 32) code))
         ((<= 65 code 90)  (list code (+ code 32)))
