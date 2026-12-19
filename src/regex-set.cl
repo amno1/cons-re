@@ -319,9 +319,9 @@ is DEPTH bytes from the root."
   (the set-index (- (the set-index (aref (links-start links) (1+ state)))
                     (the set-index (aref (links-start links) state)))))
 
-(defun %lay-out (links width)
-  "The layout of the table for LINKS, whose full rows have a transition for each
-of WIDTH byte classes, or nil if the table would be too big."
+;; The layout of the table for LINKS, whose full rows have a transition for each
+;; of WIDTH byte classes, or nil if the table would be too big.
+(defun %layout (links width)
   (declare (type set-links links)
            (type (integer 1 256) width))
   (let* ((count (links-count links))
@@ -506,7 +506,7 @@ number 0 is for the others, and no string holds a newline."
               (fat (make-fat-teddy strings case-fold)))
           (if fat
               (%scanned-set tree classes fat)
-              (let ((layout (%lay-out (%link tree) width)))
+              (let ((layout (%layout (%link tree) width)))
                 (when layout
                   (%write-set layout classes strings case-fold)))))))))
 
