@@ -30,17 +30,17 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(defconstant +dfa-table-size+ (ash 1 19)
-  "The most entries a transition table grows to: 2 MiB.")
+(defconstant +dfa-table-size+ (ash 1 19) ;; 2 MiB
+  "Number of entries a transition table can grow to.")
 
 (defconstant +dfa-first-size+ 4096
-  "The entries a transition table begins with.")
+  "The initial number of entries in a transition table.")
 
 (defconstant +dfa-first-window+ 512
-  "The bytes scanned in one piece after a match.")
+  "Bytes in the first window of a search, and in the one after a match.")
 
 (defconstant +dfa-last-window+ (* 64 1024)
-  "The most bytes scanned as four pieces side by side.")
+  "Bytes in the largest window, scanned as four pieces side by side.")
 
 (defconstant +dfa-unknown+ 0)
 (defconstant +dfa-match+ 1)
