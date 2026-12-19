@@ -1459,7 +1459,7 @@ a lowercase letter.  Return the ones that do and all."
         (all 0)
         ;; the last place was BYTE
         (prev 0)
-        (fold-bit (if fold 32 0)))
+        (fold-bit (if (and fold (<= 97 byte 122)) 32 0)))
     (declare (type fixnum i matched all)
              (type bit prev)
              (type (unsigned-byte 8) fold-bit))
