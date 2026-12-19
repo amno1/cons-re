@@ -1392,11 +1392,10 @@ has vectors."
              (incf j))
     (the fixnum (- end start))))
 
-(defmacro %cr-match-mask (kind v lo0-v span0-v lo1-v span1-v t0 t1 delim-v low high nibble zero-v)
+(defmacro %cr-match-mask (kind v lo0-v span0-v lo1-v span1-v t0 t1 delim-v
+                          low high nibble zero-v)
   "Return the width-bit mask of bytes in vector V belonging to CHARSET-RUN KIND."
-  ;; WMASK is a 64-bit integer that is boxed to be put into the form.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((wmask (if (simd-backend-p "avx512") #xffffffffffffffff #xffffffff)))
+  (let ((wmask `(ldb (byte ,(if (simd-backend-p "avx512") 64 32) 0) -1)))
     (ecase kind
       (:range
        `(%mask-range-8 ,v ,lo0-v ,span0-v ,zero-v))
