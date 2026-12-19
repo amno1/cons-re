@@ -61,11 +61,11 @@
 
 (deftype set-vector ()
   "A vector of states or transitions."
-  '(simple-array (unsigned-byte 32) (*)))
+  'u32-vector)
 
 (deftype set-octets ()
   "A vector of byte classes."
-  '(simple-array (unsigned-byte 8) (*)))
+  'ub8-vector)
 
 (defstruct (string-set (:conc-name set-) (:constructor %make-set)
                        (:copier nil) (:predicate nil))

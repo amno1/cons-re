@@ -42,14 +42,16 @@
                      (:copier nil))
   (pos nil))
 
-(deftype adjustable-vector () '(and (vector t) (not simple-array)))
+(deftype adjustable-vector ()
+  "A vector of any objects that may be extended."
+  'growable-vector)
 
 (declaim (inline const-at))
 (defun const-at (consts index)
   "The constant INDEX of CONSTS, a vector made with a fill pointer."
   (declare (type adjustable-vector consts)
            (type fixnum index))
-  (svref (the simple-vector (sb-kernel:%array-data consts)) index))
+  (aref consts index))
 
 (declaim (inline repeat-min repeat-max))
 (defun repeat-min (node)
@@ -241,7 +243,7 @@
           (let ((cnt (logcount set)))
             (cond
               ((= cnt 1)
-               (let ((b (loop for k below 128 when (logbitp k set) return k)))
+               (let ((b (1- (integer-length set))))
                  (setf (cs-skip-kind charset) :byte
                        (cs-skip-byte charset) b)))
               ((> cnt 1)
