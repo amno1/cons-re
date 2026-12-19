@@ -801,6 +801,42 @@ build has vectors."
              (incf i))
     n))
 
+;; The vector part of the count is written by the functions below, when the
+;; count is compiled.  The mask of a vector has a bit for each BYTE in it.  A
+;; BYTE ends an empty line if the place before it is a BYTE too, so the mask
+;; is shifted by one place and ANDed with itself.  PREV is the last place of the
+;; vector before, which is the bit that is shifted in.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %empty-tally (width offset)
+    "The code that counts the vector of WIDTH bytes at I plus OFFSET."
+    (declare (type (integer 1 64) width))
+    `(let ((mask (the (unsigned-byte ,width)
+                      (%mask-8= (%load-8 sap (+ i ,offset))
+                                target))))
+       (incf all (fpopcount mask))
+       (incf empty
+             (fpopcount
+              (logand mask
+                      (logior (ldb (byte ,width 0)
+                                   (ash mask 1))
+                              prev))))
+       (setf prev (ash mask ,(- 1 width))))))
+
+(defmacro %count-empty-vectors ()
+  "Count the bytes of SAP that are BYTE from I on, in whole vectors, if the
+build has vectors."
+  (let ((width (regex-simd-width 1)))
+    (when (plusp width)
+      `(let ((target (%broadcast-8 byte)))
+         (loop while (<= (+ i ,(* 4 width)) end)
+               do ,@(loop for k below 4
+                          collect (%empty-tally width (* k width)))
+                  (incf i ,(* 4 width)))
+         (loop while (<= (+ i ,width) end)
+               do ,(%empty-tally width 0)
+                  (incf i ,width))))))
+
 (defun simd-count-empty-lines-sap (sap start end byte)
   "Count the occurrences of BYTE in SAP[START..END), and those that end an
 empty line.  START begins a line.  Return the empty ones and all."
@@ -815,30 +851,7 @@ empty line.  START begins a line.  Return the empty ones and all."
         (prev 1))
     (declare (type fixnum i empty all)
              (type bit prev))
-    #.(let ((width (regex-simd-width 1)))
-        (when (plusp width)
-          `(let ((target (%broadcast-8 byte)))
-             (macrolet ((tally (offset)
-                          `(let ((mask (the (unsigned-byte ,',width)
-                                            (%mask-8= (%load-8 sap (+ i ,offset))
-                                                      target))))
-                             (incf all (fpopcount mask))
-                             (incf empty
-                                   (fpopcount
-                                    (logand mask
-                                            (logior (ldb (byte ,',width 0)
-                                                         (ash mask 1))
-                                                    prev))))
-                             (setf prev (ash mask ,',(- 1 width))))))
-               (loop while (<= (+ i ,(* 4 width)) end)
-                     do (tally 0)
-                        (tally ,width)
-                        (tally ,(* 2 width))
-                        (tally ,(* 3 width))
-                        (incf i ,(* 4 width)))
-               (loop while (<= (+ i ,width) end)
-                     do (tally 0)
-                        (incf i ,width))))))
+    (%count-empty-vectors)
     (loop while (< i end)
           do (cond ((/= (sb-sys:sap-ref-8 sap i) byte)
                     (setf prev 0))
