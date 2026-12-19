@@ -862,6 +862,15 @@
           (when (%atom-byte-p atom byte case-fold utf8)
             (setf (sbit set byte) 1)))))))
 
+(defun pattern-text (octets utf8)
+  "OCTETS as a string: decoded as UTF-8 if UTF8 and they are, else a character
+for each byte."
+  (declare (type ub8-vector octets))
+  (or (and utf8
+           (handler-case (sb-ext:octets-to-string octets :external-format :utf-8)
+             (error () nil)))
+      (map 'simple-string #'code-char octets)))
+
 (defun compile-regexp (pattern &key (dialect :bre) case-fold posix
                                     (utf8 t) (line-delim 10) multiline
                                     longest)
@@ -875,7 +884,7 @@ longest match; LONGEST asks for the longest match alone."
          (codes (pattern-codes pattern utf8))
          (pat-str (if (stringp pattern)
                       (coerce pattern 'simple-string)
-                      (map 'simple-string #'code-char (the ub8-vector pattern)))))
+                      (pattern-text pattern utf8))))
     (multiple-value-bind (ast group-count)
         (parse-regexp codes :dialect dialect :case-fold case-fold
                             :posix posix :utf8 utf8)
