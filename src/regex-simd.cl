@@ -1246,8 +1246,10 @@ The string is looked for, and the run is followed back from it."
         (lit-end (- (+ stop 1) (length (the ub8-vector (pf-lit pf))))))
     (declare (type fixnum lead-min lit-end))
     (loop with scan of-type fixnum = (+ low lead-min)
-          while (< scan lit-end)
-          for lpos of-type fixnum = (%lead-literal-forward pf sap scan lit-end)
+          for lpos of-type fixnum
+            = (if (< scan lit-end)
+                  (%lead-literal-forward pf sap scan lit-end)
+                  -1)
           do (when (< lpos 0)
                (return -1))
              (let ((start (%lead-run-start pf sap lpos low)))
@@ -1256,8 +1258,7 @@ The string is looked for, and the run is followed back from it."
                  (return -1))
                (when (>= (- lpos start) lead-min)
                  (return start))
-               (setf scan (1+ lpos)))
-          finally (return -1))))
+               (setf scan (1+ lpos))))))
 
 (defun %candidate-lead-backward (pf sap low high beg stop)
   "The next start of a run of a set before a string, or -1, going backward."
@@ -1269,9 +1270,10 @@ The string is looked for, and the run is followed back from it."
         (lit-end (- (+ stop 1) (length (the ub8-vector (pf-lit pf))))))
     (declare (type fixnum lead-min lit-end))
     (loop with lit-floor of-type fixnum = (+ low lead-min)
-          while (> lit-end lit-floor)
           for lpos of-type fixnum
-            = (%lead-literal-backward pf sap lit-floor lit-end)
+            = (if (> lit-end lit-floor)
+                  (%lead-literal-backward pf sap lit-floor lit-end)
+                  -1)
           do (when (< lpos 0)
                (return -1))
              ;; the last start in the run that is also in [LOW, HIGH]
@@ -1280,8 +1282,7 @@ The string is looked for, and the run is followed back from it."
                (declare (type fixnum run-start start))
                (when (and (>= start low) (>= start run-start))
                  (return start)))
-             (setf lit-end lpos)
-          finally (return -1))))
+             (setf lit-end lpos))))
 
 (defun %candidate-teddy (pf sap low high stop forward)
   "The next place of one of many strings, or -1."
