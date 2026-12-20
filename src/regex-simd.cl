@@ -1011,6 +1011,8 @@ one.  If FOLD, a letter of the other case is replaced too."
   (defun %replace-vectors (package-name width)
     "The code that copies in vectors of WIDTH bytes of the package, or nil if
 there is no such package."
+    (declare (type string package-name)
+             (type (integer 1 64) width))
     (let ((package (find-package package-name)))
       (when package
         (let ((broadcast (find-symbol (format nil "U8.~D-BROADCAST" width)
@@ -1342,7 +1344,8 @@ The string is looked for, and the run is followed back from it."
   (defun %translit-vectors (package-name width)
     "The code that transliterates the vectors of WIDTH bytes of SRC-SAP from I
 on, or nil if there is no such package."
-    (declare (type (integer 1 64) width))
+    (declare (type string package-name)
+             (type (integer 1 64) width))
     (let ((package (find-package package-name)))
       (when package
         (flet ((operation (suffix)
