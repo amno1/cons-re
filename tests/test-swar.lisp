@@ -73,7 +73,9 @@
                       (wf4 (with-tier :scalar (simd-find-bytes4-u8-sap-forward sap start end 9 10 13 32)))
                       (wb4 (with-tier :scalar (cons-re::simd-find-bytes4-u8-sap-backward sap start end 9 10 13 32)))
                       (wal-f (with-tier :scalar (cons-re::simd-find-ascii-lut-sap-forward sap start end wide)))
-                      (wal-b (with-tier :scalar (cons-re::simd-find-ascii-lut-sap-backward sap start end wide))))
+                      (wal-b (with-tier :scalar (cons-re::simd-find-ascii-lut-sap-backward sap start end wide)))
+                      (wan-f (with-tier :scalar (cons-re::simd-find-ascii-lut-or-nonascii-sap-forward sap start end wide)))
+                      (wan-b (with-tier :scalar (cons-re::simd-find-ascii-lut-or-nonascii-sap-backward sap start end wide))))
                   (dolist (tier tiers)
                     (check (list 'bytes2-fwd tier len start)
                            (with-tier tier (simd-find-bytes2-u8-sap-forward sap start end 9 255)) wf2)
@@ -86,7 +88,11 @@
                     (check (list 'ascii-lut-fwd tier len start)
                            (with-tier tier (cons-re::simd-find-ascii-lut-sap-forward sap start end wide)) wal-f)
                     (check (list 'ascii-lut-bwd tier len start)
-                           (with-tier tier (cons-re::simd-find-ascii-lut-sap-backward sap start end wide)) wal-b)))
+                           (with-tier tier (cons-re::simd-find-ascii-lut-sap-backward sap start end wide)) wal-b)
+                    (check (list 'ascii-lut-nonascii-fwd tier len start)
+                           (with-tier tier (cons-re::simd-find-ascii-lut-or-nonascii-sap-forward sap start end wide)) wan-f)
+                    (check (list 'ascii-lut-nonascii-bwd tier len start)
+                           (with-tier tier (cons-re::simd-find-ascii-lut-or-nonascii-sap-backward sap start end wide)) wan-b)))
                 (when (> (- end start) 4)
                   (let ((lstop (- end 3)))
                     (dolist (fold '(nil t))
@@ -302,7 +308,7 @@
                                  (make-string 20 :initial-element #\q)))
                (buf (sb-ext:string-to-octets raw :external-format :utf-8))
                (len (length buf))
-               (bt (remove :swar tiers)))
+               (bt tiers))
           (sb-sys:with-pinned-objects (buf)
             (let ((sap (sb-sys:vector-sap buf)))
               ;; Exhaustive interesting windows including short spans and stop-2 limits
@@ -314,10 +320,18 @@
                         (hi (min high len)))
                     (when (<= lo hi)
                       (dolist (stop (list hi (min len (1+ hi)) (min len (+ hi 2)) len))
-                        (let ((want (with-tier :scalar
+                        (let ((wf (with-tier :scalar
+                                    (cons-re::simd-find-teddy-sap-forward
+                                     sap lo stop lits wide0 wide1 min-len cf wide2 by-first)))
+                              (want (with-tier :scalar
                                       (cons-re::simd-find-teddy-sap-backward
                                        sap lo hi lits stop cf by-first wide0 wide1 min-len wide2))))
                           (dolist (tier bt)
+                            (check (list 'teddy-fwd tier strs cf lo stop)
+                                   (with-tier tier
+                                     (cons-re::simd-find-teddy-sap-forward
+                                      sap lo stop lits wide0 wide1 min-len cf wide2 by-first))
+                                   wf)
                             (check (list 'teddy-bwd tier strs cf lo hi stop)
                                    (with-tier tier
                                      (cons-re::simd-find-teddy-sap-backward
@@ -349,7 +363,7 @@
                        sap 0 len lits len nil by-first wide0 wide1 2 nil))))
           ;; "abcbabc" starts at 10; last match is "bc" at 15
           (check 'teddy-bwd-overlap-exact want 15)
-          (dolist (tier (remove :swar tiers))
+          (dolist (tier tiers)
             (check (list 'teddy-bwd-overlap tier)
                    (with-tier tier
                      (cons-re::simd-find-teddy-sap-backward
@@ -367,7 +381,7 @@
                  :external-format :utf-8)))
       (sb-sys:with-pinned-objects (buf)
         (let ((sap (sb-sys:vector-sap buf)))
-          (dolist (tier (cons :scalar (remove :swar tiers)))
+          (dolist (tier (cons :scalar tiers))
             ;; len=66, hit "ab" at 63..65, high=65 (limit=64=stop-2)
             (check (list 'teddy-bwd-straddle-63 tier)
                    (with-tier tier
