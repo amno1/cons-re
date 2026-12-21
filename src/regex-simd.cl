@@ -3761,79 +3761,167 @@ bytes plus 1 lead byte) when the preceding SIMD block contained high bytes."
                     (>= (sb-sys:sap-ref-8 sap (1- i)) #xc0))
            (decf i)))))
 
+  #+cons-re-avx512bw
+  (defun %utf8-high-nibble-avx512 (v)
+    "The form for the high nibble of each byte of V."
+    `(avx512bw:u8.64-and
+      (avx512bw:u8.64!
+       (avx512bw:u16.32-shiftr (avx512bw:u16.32! ,v) 4))
+      nibble))
+
+  #+cons-re-avx512bw
+  (defun %utf8-classify-avx512 ()
+    "The bindings that find the bytes of CURR that do not fit the three before
+them; ERR has a bit for each."
+    `((prev1 (avx512bw:u8.64-sap-ref sap (1- i)))
+      (prev2 (avx512bw:u8.64-sap-ref sap (- i 2)))
+      (prev3 (avx512bw:u8.64-sap-ref sap (- i 3)))
+      (p1-hi ,(%utf8-high-nibble-avx512 'prev1))
+      (p1-lo (avx512bw:u8.64-and prev1 nibble))
+      (c-hi ,(%utf8-high-nibble-avx512 'curr))
+      (sc (avx512bw:u8.64-and
+           (avx512bw:u8.64-and
+            (avx512bw:u8.64-shuffle t-b1-hi p1-hi)
+            (avx512bw:u8.64-shuffle t-b1-lo p1-lo))
+           (avx512bw:u8.64-shuffle t-b2-hi c-hi)))
+      (m-nz (avx512bw:m8.64-value
+             (avx512bw:u8.64-mask/= sc zero-v)))
+      (m-tc (avx512bw:m8.64-value
+             (avx512bw:u8.64-mask>= sc v-80)))
+      (m34 (logior
+            (avx512bw:m8.64-value (avx512bw:u8.64-mask>= prev2 v-e0))
+            (avx512bw:m8.64-value (avx512bw:u8.64-mask>= prev3 v-f0))))
+      (err (logior (logxor m-nz m-tc)
+                   (logxor m-tc m34)))))
+
+  #+cons-re-avx512bw
+  (defun %utf8-block-avx512 (fn-name)
+    "Check the 64 bytes at I, and leave the loop at the first block in error."
+    `(let* ((curr (avx512bw:u8.64-sap-ref sap i))
+            (nonascii (avx512bw:m8.64-value
+                       (avx512bw:u8.64-mask>= curr v-80))))
+       (declare (type (unsigned-byte 64) nonascii))
+       (cond
+         ((zerop (logior nonascii prev-high))
+          (incf i 64))
+         ((< i (the fixnum (+ start 3)))
+          ,(%utf8-kl-preamble fn-name))
+         (t
+          (let* ,(%utf8-classify-avx512)
+            (declare (type (unsigned-byte 64) m-nz m-tc m34 err))
+            (when (plusp err)
+              (return))
+            (setf prev-high nonascii)
+            (incf i 64))))))
+
+  #+cons-re-avx512bw
+  (defun %utf8-validate-avx512 (fn-name)
+    "Keiser-Lemire validation over overlapping SAP loads."
+    `(let ((luts +utf8-kl-luts+)
+           (prev-high 0))
+       (declare (type (unsigned-byte 64) prev-high))
+       (sb-sys:with-pinned-objects (luts)
+         (let* ((tsap (sb-sys:vector-sap luts))
+                (t-b1-hi (avx512bw:u8.64-sap-ref tsap 0))
+                (t-b1-lo (avx512bw:u8.64-sap-ref tsap 64))
+                (t-b2-hi (avx512bw:u8.64-sap-ref tsap 128))
+                (nibble (avx512bw:u8.64-broadcast #x0f))
+                (zero-v (avx512bw:u8.64-broadcast 0))
+                (v-e0 (avx512bw:u8.64-broadcast #xe0))
+                (v-f0 (avx512bw:u8.64-broadcast #xf0)))
+           (loop while (<= (+ i 64) end)
+                 do ,(%utf8-block-avx512 fn-name))))
+       ,(%utf8-kl-rewind)))
+
   (defun %utf8-valid-avx512 (fn-name)
     #+cons-re-avx512bw
     `(when (<= (+ i 64) end)
        (let ((v-80 (avx512bw:u8.64-broadcast #x80)))
-         ;; Phase 1: pure-ASCII fast-skip (no LUT loads until a high byte appears).
+         ;; Phase 1: pure-ASCII fast-skip (no LUT loads until a high byte
+         ;; appears).
          (loop while (<= (+ i 64) end)
                do (let ((curr (avx512bw:u8.64-sap-ref sap i)))
                     (when (plusp (avx512bw:m8.64-value
                                   (avx512bw:u8.64-mask>= curr v-80)))
                       (return))
                     (incf i 64)))
-         ;; Phase 2: Keiser-Lemire validation over overlapping SAP loads.
          (when (<= (+ i 64) end)
-           (let ((luts +utf8-kl-luts+)
-                 (prev-high 0))
-             (declare (type (unsigned-byte 64) prev-high))
-             (sb-sys:with-pinned-objects (luts)
-               (let* ((tsap (sb-sys:vector-sap luts))
-                      (t-b1-hi (avx512bw:u8.64-sap-ref tsap 0))
-                      (t-b1-lo (avx512bw:u8.64-sap-ref tsap 64))
-                      (t-b2-hi (avx512bw:u8.64-sap-ref tsap 128))
-                      (nibble  (avx512bw:u8.64-broadcast #x0f))
-                      (zero-v  (avx512bw:u8.64-broadcast 0))
-                      (v-e0    (avx512bw:u8.64-broadcast #xe0))
-                      (v-f0    (avx512bw:u8.64-broadcast #xf0)))
-                 (loop while (<= (+ i 64) end)
-                       do (let* ((curr (avx512bw:u8.64-sap-ref sap i))
-                                 (nonascii (avx512bw:m8.64-value
-                                            (avx512bw:u8.64-mask>= curr v-80))))
-                            (declare (type (unsigned-byte 64) nonascii))
-                            (cond
-                              ((zerop (logior nonascii prev-high))
-                               (incf i 64))
-                              ((< i (the fixnum (+ start 3)))
-                               ,(%utf8-kl-preamble fn-name))
-                              (t
-                               (let* ((prev1 (avx512bw:u8.64-sap-ref sap (1- i)))
-                                      (prev2 (avx512bw:u8.64-sap-ref sap (- i 2)))
-                                      (prev3 (avx512bw:u8.64-sap-ref sap (- i 3)))
-                                      (p1-hi (avx512bw:u8.64-and
-                                              (avx512bw:u8.64!
-                                               (avx512bw:u16.32-shiftr
-                                                (avx512bw:u16.32! prev1) 4))
-                                              nibble))
-                                      (p1-lo (avx512bw:u8.64-and prev1 nibble))
-                                      (c-hi  (avx512bw:u8.64-and
-                                              (avx512bw:u8.64!
-                                               (avx512bw:u16.32-shiftr
-                                                (avx512bw:u16.32! curr) 4))
-                                              nibble))
-                                      (sc (avx512bw:u8.64-and
-                                           (avx512bw:u8.64-and
-                                            (avx512bw:u8.64-shuffle t-b1-hi p1-hi)
-                                            (avx512bw:u8.64-shuffle t-b1-lo p1-lo))
-                                           (avx512bw:u8.64-shuffle t-b2-hi c-hi)))
-                                      (m-nz (avx512bw:m8.64-value
-                                             (avx512bw:u8.64-mask/= sc zero-v)))
-                                      (m-tc (avx512bw:m8.64-value
-                                             (avx512bw:u8.64-mask>= sc v-80)))
-                                      (m34  (logior
-                                             (avx512bw:m8.64-value
-                                              (avx512bw:u8.64-mask>= prev2 v-e0))
-                                             (avx512bw:m8.64-value
-                                              (avx512bw:u8.64-mask>= prev3 v-f0))))
-                                      (err  (logior (logxor m-nz m-tc)
-                                                    (logxor m-tc m34))))
-                                 (declare (type (unsigned-byte 64) m-nz m-tc m34 err))
-                                 (when (plusp err)
-                                   (return))
-                                 (setf prev-high nonascii)
-                                 (incf i 64))))))))
-             ,(%utf8-kl-rewind)))))
+           ,(%utf8-validate-avx512 fn-name))))
     #-cons-re-avx512bw nil)
+
+  #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+  (defun %utf8-high-nibble-avx2 (v)
+    "The form for the high nibble of each byte of V."
+    `(avx2:u8.32-and
+      (avx2:u8.32!
+       (avx2:u32.8-shiftr (avx2:u32.8! ,v) 4))
+      nibble))
+
+  #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+  (defun %utf8-classify-avx2 ()
+    "The bindings that find the bytes of CURR that do not fit the three before
+them; ERR has a bit for each."
+    `((prev1 (avx2:u8.32-sap-ref sap (1- i)))
+      (prev2 (avx2:u8.32-sap-ref sap (- i 2)))
+      (prev3 (avx2:u8.32-sap-ref sap (- i 3)))
+      (p1-hi ,(%utf8-high-nibble-avx2 'prev1))
+      (p1-lo (avx2:u8.32-and prev1 nibble))
+      (c-hi ,(%utf8-high-nibble-avx2 'curr))
+      (sc (avx2:u8.32-and
+           (avx2:u8.32-and
+            (avx2:u8.32-shuffle t-b1-hi p1-hi)
+            (avx2:u8.32-shuffle t-b1-lo p1-lo))
+           (avx2:u8.32-shuffle t-b2-hi c-hi)))
+      (m-nz (logandc1
+             (avx2:u8.32-movemask (avx2:u8.32= sc zero-v))
+             #xffffffff))
+      (m-tc (avx2:u8.32-movemask sc))
+      (is34 (avx2:u8.32-or
+             (avx2:u8.32-sat- prev2 v-df)
+             (avx2:u8.32-sat- prev3 v-ef)))
+      (m34 (logandc1
+            (avx2:u8.32-movemask (avx2:u8.32= is34 zero-v))
+            #xffffffff))
+      (err (logior (logxor m-nz m-tc)
+                   (logxor m-tc m34)))))
+
+  #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+  (defun %utf8-block-avx2 (fn-name)
+    "Check the 32 bytes at I, and leave the loop at the first block in error."
+    `(let* ((curr (avx2:u8.32-sap-ref sap i))
+            (nonascii (avx2:u8.32-movemask curr)))
+       (declare (type (unsigned-byte 32) nonascii))
+       (cond
+         ((zerop (logior nonascii prev-high))
+          (incf i 32))
+         ((< i (the fixnum (+ start 3)))
+          ,(%utf8-kl-preamble fn-name))
+         (t
+          (let* ,(%utf8-classify-avx2)
+            (declare (type (unsigned-byte 32) m-nz m-tc m34 err))
+            (when (plusp err)
+              (return))
+            (setf prev-high nonascii)
+            (incf i 32))))))
+
+  #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+  (defun %utf8-validate-avx2 (fn-name)
+    "Keiser-Lemire validation over overlapping SAP loads."
+    `(let ((luts +utf8-kl-luts+)
+           (prev-high 0))
+       (declare (type (unsigned-byte 32) prev-high))
+       (sb-sys:with-pinned-objects (luts)
+         (let* ((tsap (sb-sys:vector-sap luts))
+                (t-b1-hi (avx2:u8.32-sap-ref tsap 0))
+                (t-b1-lo (avx2:u8.32-sap-ref tsap 64))
+                (t-b2-hi (avx2:u8.32-sap-ref tsap 128))
+                (nibble (avx2:u8.32-broadcast #x0f))
+                (zero-v (avx2:u8.32-broadcast 0))
+                (v-df (avx2:u8.32-broadcast #xdf))
+                (v-ef (avx2:u8.32-broadcast #xef)))
+           (loop while (<= (+ i 32) end)
+                 do ,(%utf8-block-avx2 fn-name))))
+       ,(%utf8-kl-rewind)))
 
   (defun %utf8-valid-avx2 (fn-name)
     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
@@ -3844,69 +3932,8 @@ bytes plus 1 lead byte) when the preceding SIMD block contained high bytes."
                   (when (plusp (avx2:u8.32-movemask curr))
                     (return))
                   (incf i 32)))
-       ;; Phase 2: Keiser-Lemire validation over overlapping SAP loads.
        (when (<= (+ i 32) end)
-         (let ((luts +utf8-kl-luts+)
-               (prev-high 0))
-           (declare (type (unsigned-byte 32) prev-high))
-           (sb-sys:with-pinned-objects (luts)
-             (let* ((tsap (sb-sys:vector-sap luts))
-                    (t-b1-hi (avx2:u8.32-sap-ref tsap 0))
-                    (t-b1-lo (avx2:u8.32-sap-ref tsap 64))
-                    (t-b2-hi (avx2:u8.32-sap-ref tsap 128))
-                    (nibble  (avx2:u8.32-broadcast #x0f))
-                    (zero-v  (avx2:u8.32-broadcast 0))
-                    (v-df    (avx2:u8.32-broadcast #xdf))
-                    (v-ef    (avx2:u8.32-broadcast #xef)))
-               (loop while (<= (+ i 32) end)
-                     do (let* ((curr (avx2:u8.32-sap-ref sap i))
-                               (nonascii (avx2:u8.32-movemask curr)))
-                          (declare (type (unsigned-byte 32) nonascii))
-                          (cond
-                            ((zerop (logior nonascii prev-high))
-                             (incf i 32))
-                            ((< i (the fixnum (+ start 3)))
-                             ,(%utf8-kl-preamble fn-name))
-                            (t
-                             (let* ((prev1 (avx2:u8.32-sap-ref sap (1- i)))
-                                    (prev2 (avx2:u8.32-sap-ref sap (- i 2)))
-                                    (prev3 (avx2:u8.32-sap-ref sap (- i 3)))
-                                    (p1-hi (avx2:u8.32-and
-                                            (avx2:u8.32!
-                                             (avx2:u32.8-shiftr
-                                              (avx2:u32.8! prev1) 4))
-                                            nibble))
-                                    (p1-lo (avx2:u8.32-and prev1 nibble))
-                                    (c-hi  (avx2:u8.32-and
-                                            (avx2:u8.32!
-                                             (avx2:u32.8-shiftr
-                                              (avx2:u32.8! curr) 4))
-                                            nibble))
-                                    (sc (avx2:u8.32-and
-                                         (avx2:u8.32-and
-                                          (avx2:u8.32-shuffle t-b1-hi p1-hi)
-                                          (avx2:u8.32-shuffle t-b1-lo p1-lo))
-                                         (avx2:u8.32-shuffle t-b2-hi c-hi)))
-                                    (m-nz (logandc1
-                                           (avx2:u8.32-movemask
-                                            (avx2:u8.32= sc zero-v))
-                                           #xffffffff))
-                                    (m-tc (avx2:u8.32-movemask sc))
-                                    (is34 (avx2:u8.32-or
-                                           (avx2:u8.32-sat- prev2 v-df)
-                                           (avx2:u8.32-sat- prev3 v-ef)))
-                                    (m34  (logandc1
-                                           (avx2:u8.32-movemask
-                                            (avx2:u8.32= is34 zero-v))
-                                           #xffffffff))
-                                    (err  (logior (logxor m-nz m-tc)
-                                                  (logxor m-tc m34))))
-                               (declare (type (unsigned-byte 32) m-nz m-tc m34 err))
-                               (when (plusp err)
-                                 (return))
-                               (setf prev-high nonascii)
-                               (incf i 32))))))))
-           ,(%utf8-kl-rewind))))
+         ,(%utf8-validate-avx2 fn-name)))
     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or)) nil)
 
   (defun %utf8-valid-swar-tail (fn-name unroll-p)
