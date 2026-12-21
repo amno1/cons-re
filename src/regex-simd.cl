@@ -900,11 +900,11 @@ on the lanes that all of them let through."
           `(loop while (<= (+ i 8) limit)
                  do ,block
                     (incf i 8))
-          `(let ((vec-limit (min limit (- stop ,(1- positions)))))
-             (declare (type fixnum vec-limit))
-             (loop while (<= (+ i 8) vec-limit)
-                   do ,block
-                      (incf i 8))))))
+          `(loop with vec-limit of-type fixnum
+                   = (min limit (- stop ,(1- positions)))
+                 while (<= (+ i 8) vec-limit)
+                 do ,block
+                    (incf i 8)))))
 
   (defun %swar-teddy-backward-arm (fn-name positions)
     "The backward search that looks at POSITIONS bytes of each literal."
@@ -914,13 +914,13 @@ on the lanes that all of them let through."
                    fn-name 'pos '(integer 0 63)
                    '(the (integer 0 63)
                      (1- (the (integer 1 64) (integer-length mask))))))))
-      `(let ((pos (min (the fixnum (- (1+ rem-limit) 8))
-                       (the fixnum (- stop ,(+ 7 positions))))))
-         (declare (type fixnum pos))
-         (loop while (>= pos low)
-               do ,block
-                  (setf rem-limit (1- pos))
-                  (decf pos 8)))))
+      `(loop with pos of-type fixnum
+               = (min (the fixnum (- (1+ rem-limit) 8))
+                      (the fixnum (- stop ,(+ 7 positions))))
+             while (>= pos low)
+             do ,block
+                (setf rem-limit (1- pos))
+                (decf pos 8))))
 
   (defun %teddy-forward-swar-body (fn-name)
     `(let* ((m0 (%teddy-u8-table wide0))
@@ -1115,18 +1115,17 @@ on the lanes that all of them let through."
            (type simple-vector literals)
            (type (or null simple-vector) by-first)
            (optimize (speed 3) (safety 0)))
-  (let ((cands (if by-first
-                   (the simple-vector
-                        (svref by-first (sb-sys:sap-ref-8 sap index)))
-                   literals))
-        (avail (- stop index)))
-    (declare (type simple-vector cands)
-             (type fixnum avail))
-    (loop for k of-type fixnum below (length cands)
-          for lit of-type ub8-vector = (svref cands k)
-          for n of-type fixnum = (length lit)
-          thereis (and (<= n avail)
-                       (literal-at-sap sap index lit case-fold)))))
+  (loop with cands of-type simple-vector
+          = (if by-first
+                (the simple-vector
+                     (svref by-first (sb-sys:sap-ref-8 sap index)))
+                literals)
+        with avail of-type fixnum = (- stop index)
+        for k of-type fixnum below (length cands)
+        for lit of-type ub8-vector = (svref cands k)
+        for n of-type fixnum = (length lit)
+        thereis (and (<= n avail)
+                     (literal-at-sap sap index lit case-fold))))
 
 (declaim (inline teddy-first-byte-p))
 (defun teddy-first-byte-p (wide0 byte)
@@ -1335,10 +1334,11 @@ bytes to candidate literal vectors."
     "Scan [low, limit] right-to-left in WIDTH-byte chunks while keeping
 load positions <= stop - (width + extra), leaving unchecked [low, rem-limit]
 for the scalar tail."
-    `(let ((pos (min (the fixnum (- (1+ rem-limit) ,width))
-                     (the fixnum (- stop ,(+ width extra))))))
-       (declare (type fixnum pos))
-       (loop while (>= pos low)
+    `(progn
+       (loop with pos of-type fixnum
+               = (min (the fixnum (- (1+ rem-limit) ,width))
+                      (the fixnum (- stop ,(+ width extra))))
+             while (>= pos low)
              do (let ((mask (the (unsigned-byte 64) ,(funcall mask-fn 'pos))))
                   (declare (type (unsigned-byte 64) mask))
                   ,(%teddy-backward-hits fn-name 'pos 'mask))
@@ -1708,14 +1708,15 @@ empty line.  START begins a line.  Return the empty ones and all."
   (defun %nth-pick-bit (fn-name shift base mask rest)
     "The code that returns the place after the REST-th bit of MASK.  BASE is the
 place of the vector."
-    `(let ((m ,mask)
-           (r ,rest))
-       (declare (type (unsigned-byte 64) m)
-                (type fixnum r))
-       (loop repeat (1- r)
-             do (setf m (logand m (1- m))))
-       (return-from ,fn-name
-         (values (+ ,base (ash (the (mod 64) (ftzcnt m)) ,(- shift)) 1) 0))))
+    `(loop with m of-type (unsigned-byte 64) = ,mask
+           with r of-type fixnum = ,rest
+           repeat (1- r)
+           do (setf m (logand m (1- m)))
+           finally (return-from ,fn-name
+                     (values (+ ,base
+                                (ash (the (mod 64) (ftzcnt m)) ,(- shift))
+                                1)
+                             0))))
 
   (defun %nth-block-hit (fn-name shift width)
     "The code that finds the place in the block of four vectors, which has the
@@ -1952,19 +1953,21 @@ Safe when SRC and DST point to the same memory with START = DST-START."
   (defun %swap-swar-loop ()
     "In-place 8-byte SWAR swap of BYTE-A and BYTE-B from I up to END."
     `(when (<= (+ i 8) end)
-       (let ((a-v (%broadcast-8/tier :swar byte-a))
-             (b-v (%broadcast-8/tier :swar byte-b))
-             (xor-v (%broadcast-8/tier :swar (logxor byte-a byte-b))))
-         (declare (type (unsigned-byte 64) a-v b-v xor-v))
-         (loop while (<= (+ i 8) end)
-               do (let* ((v (sb-sys:sap-ref-64 sap i))
-                         (m (logior (%mask-8=/tier :swar v a-v)
-                                    (%mask-8=/tier :swar v b-v)))
-                         (full-m (%swar-msb-to-full-mask m)))
-                    (declare (type (unsigned-byte 64) v m full-m))
-                    (setf (sb-sys:sap-ref-64 sap i)
-                          (logxor v (logand xor-v full-m))))
-                  (incf i 8)))))
+       (loop with a-v of-type (unsigned-byte 64)
+               = (%broadcast-8/tier :swar byte-a)
+             with b-v of-type (unsigned-byte 64)
+               = (%broadcast-8/tier :swar byte-b)
+             with xor-v of-type (unsigned-byte 64)
+               = (%broadcast-8/tier :swar (logxor byte-a byte-b))
+             while (<= (+ i 8) end)
+             do (let* ((v (sb-sys:sap-ref-64 sap i))
+                       (m (logior (%mask-8=/tier :swar v a-v)
+                                  (%mask-8=/tier :swar v b-v)))
+                       (full-m (%swar-msb-to-full-mask m)))
+                  (declare (type (unsigned-byte 64) v m full-m))
+                  (setf (sb-sys:sap-ref-64 sap i)
+                        (logxor v (logand xor-v full-m))))
+                (incf i 8))))
 
   (defun %swap-vectors (package-name width)
     "In-place vector swap of BYTE-A and BYTE-B in non-overlapping WIDTH-byte
@@ -1980,15 +1983,15 @@ blocks from I up to END."
                 (same (operation "="))
                 (select (operation "-IF")))
             `(when (<= (+ i ,width) end)
-               (let ((a-v (,broadcast byte-a))
-                     (b-v (,broadcast byte-b)))
-                 (loop while (<= (+ i ,width) end)
-                       do (let* ((v (,sap-ref sap i))
-                                 (ma (,same v a-v))
-                                 (mb (,same v b-v))
-                                 (r (,select ma b-v v)))
-                            (setf (,sap-ref sap i) (,select mb a-v r)))
-                          (incf i ,width))))))))))
+               (loop with a-v = (,broadcast byte-a)
+                     with b-v = (,broadcast byte-b)
+                     while (<= (+ i ,width) end)
+                     do (let* ((v (,sap-ref sap i))
+                               (ma (,same v a-v))
+                               (mb (,same v b-v))
+                               (r (,select ma b-v v)))
+                          (setf (,sap-ref sap i) (,select mb a-v r)))
+                        (incf i ,width)))))))))
 
 (defmacro %define-swap-u8-tiers ()
   `(progn
@@ -2615,29 +2618,28 @@ it holds."
   (defun %lead-swar-byte-fallback (fn-name)
     "SWAR byte-search + 8-byte cached-table verification with overlap watermark
 for arbitrary :pos-lut sets."
-    `(let ((target (%broadcast-8/tier :swar byte))
-           (fold-v (%broadcast-8/tier :swar fold-bit))
-           (cs-tbl (when (and cr (eq (cr-kind cr) :pos-lut))
-                     (%ascii-lut-u8-table
-                      (the (simple-array (unsigned-byte 8) (128))
-                           (cr-lut-wide cr))
-                      nil)))
-           (ok-lo 0)
-           (ok-hi 0))
-       (declare (type (unsigned-byte 64) target fold-v)
-                (type (or null (simple-array (unsigned-byte 8) (256))) cs-tbl)
-                (type fixnum ok-lo ok-hi))
-       (loop while (<= (+ i 8) end)
-             do (let ((mask (%mask-8=/tier
-                             :swar
-                             (logior (sb-sys:sap-ref-64 sap i) fold-v)
-                             target))
-                      (next-i (+ i 8)))
-                  (declare (type (unsigned-byte 64) mask)
-                           (type fixnum next-i))
-                  (loop while (plusp mask)
-                        do ,(%lead-check-lane-form fn-name))
-                  (setf i next-i)))))
+    `(loop with target of-type (unsigned-byte 64)
+             = (%broadcast-8/tier :swar byte)
+           with fold-v of-type (unsigned-byte 64)
+             = (%broadcast-8/tier :swar fold-bit)
+           with cs-tbl of-type (or null (simple-array (unsigned-byte 8) (256)))
+             = (when (and cr (eq (cr-kind cr) :pos-lut))
+                 (%ascii-lut-u8-table
+                  (the (simple-array (unsigned-byte 8) (128)) (cr-lut-wide cr))
+                  nil))
+           with ok-lo of-type fixnum = 0
+           with ok-hi of-type fixnum = 0
+           while (<= (+ i 8) end)
+           do (let ((mask (%mask-8=/tier
+                           :swar
+                           (logior (sb-sys:sap-ref-64 sap i) fold-v)
+                           target))
+                    (next-i (+ i 8)))
+                (declare (type (unsigned-byte 64) mask)
+                         (type fixnum next-i))
+                (loop while (plusp mask)
+                      do ,(%lead-check-lane-form fn-name))
+                (setf i next-i))))
 
   (defun %lead-tier-vector-dispatch (tier fn-name)
     (ecase tier
@@ -3240,38 +3242,40 @@ vector with a byte that is not ASCII is done one character at a time."
     (declare (type (integer 1 64) width wbits))
     `(when (>= (- end start) ,width)
        (sb-sys:with-pinned-objects (wide)
-         (let* ((tables (sb-sys:vector-sap wide))
-                (low (%load-8/tier ,tier tables 0))
-                (high (%load-8/tier ,tier tables 64))
-                (nibble (%broadcast-8/tier ,tier 15)))
-           (loop while (<= (+ i ,width) end)
-                 do (let ((v (%load-8/tier ,tier sap i)))
-                      (if (zerop (%nonascii-mask-8/tier ,tier v))
-                          ,(%utf8-vector-hit fn-name tier invert-p width wbits)
-                          (let ((block-end (+ i ,width)))
-                            (declare (type fixnum block-end))
-                            ,(%utf8-scan-until fn-name invert-p 'block-end)))))))))
+         (loop with tables = (sb-sys:vector-sap wide)
+               with low = (%load-8/tier ,tier tables 0)
+               with high = (%load-8/tier ,tier tables 64)
+               with nibble = (%broadcast-8/tier ,tier 15)
+               while (<= (+ i ,width) end)
+               do (let ((v (%load-8/tier ,tier sap i)))
+                    (if (zerop (%nonascii-mask-8/tier ,tier v))
+                        ,(%utf8-vector-hit fn-name tier invert-p width wbits)
+                        (let ((block-end (+ i ,width)))
+                          (declare (type fixnum block-end))
+                          ,(%utf8-scan-until fn-name invert-p
+                                             'block-end))))))))
 
   (defun %utf8-swar-mode-loop (fn-name syntax-mode invert-p)
     `(when (>= (- end start) 8)
-       (let ((delim-v (%broadcast-8/tier :swar (cr-delim cr))))
-         (declare (type (unsigned-byte 64) delim-v))
-         (loop while (<= (+ i 8) end)
-               do (let ((v (sb-sys:sap-ref-64 sap i)))
-                    (declare (type (unsigned-byte 64) v))
-                    (if (zerop (%nonascii-mask-8/tier :swar v))
-                        (let* ((raw (%swar-utf8-syntax-ascii-mask ,syntax-mode v delim-v))
-                               (m ,(if invert-p
-                                       `(logxor raw #x8080808080808080)
-                                       'raw)))
-                          (declare (type (unsigned-byte 64) raw m))
-                          (when (plusp m)
-                            (return-from ,fn-name
-                              (+ i (ash (the (mod 64) (ftzcnt m)) -3))))
-                          (incf i 8))
-                        (let ((block-end (+ i 8)))
-                          (declare (type fixnum block-end))
-                          ,(%utf8-scan-until fn-name invert-p 'block-end))))))))
+       (loop with delim-v of-type (unsigned-byte 64)
+               = (%broadcast-8/tier :swar (cr-delim cr))
+             while (<= (+ i 8) end)
+             do (let ((v (sb-sys:sap-ref-64 sap i)))
+                  (declare (type (unsigned-byte 64) v))
+                  (if (zerop (%nonascii-mask-8/tier :swar v))
+                      (let* ((raw (%swar-utf8-syntax-ascii-mask
+                                   ,syntax-mode v delim-v))
+                             (m ,(if invert-p
+                                     `(logxor raw #x8080808080808080)
+                                     'raw)))
+                        (declare (type (unsigned-byte 64) raw m))
+                        (when (plusp m)
+                          (return-from ,fn-name
+                            (+ i (ash (the (mod 64) (ftzcnt m)) -3))))
+                        (incf i 8))
+                      (let ((block-end (+ i 8)))
+                        (declare (type fixnum block-end))
+                        ,(%utf8-scan-until fn-name invert-p 'block-end)))))))
 
   (defun %utf8-swar-loop (fn-name invert-p)
     `(case mode
@@ -3443,15 +3447,14 @@ a lowercase letter.  Return the ones that do and all."
 (defmacro %run-mask (raw before k wbits shift)
   "The places of RAW, a WBITS-bit mask, that end a run of K ones.  BEFORE is the
 mask of the vector before."
-  `(let ((run ,raw))
-     (declare (type (unsigned-byte ,wbits) run))
-     (loop for j of-type (integer 1 8) from 1 below ,k
-           for bit-shift of-type (integer 1 63) = (ash j ,shift)
-           do (setf run
-                    (logand run
-                            (logior (ldb (byte ,wbits 0) (ash ,raw bit-shift))
-                                    (ash ,before (- bit-shift ,wbits))))))
-     run))
+  `(loop with run of-type (unsigned-byte ,wbits) = ,raw
+         for j of-type (integer 1 8) from 1 below ,k
+         for bit-shift of-type (integer 1 63) = (ash j ,shift)
+         do (setf run
+                  (logand run
+                          (logior (ldb (byte ,wbits 0) (ash ,raw bit-shift))
+                                  (ash ,before (- bit-shift ,wbits)))))
+         finally (return run)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %cr-count-bindings (tier kind)
@@ -3755,16 +3758,15 @@ bounds and I sits on a valid UTF-8 character boundary."
     "Rewind I back past any straddling UTF-8 sequence (at most 3 continuation
 bytes plus 1 lead byte) when the preceding SIMD block contained high bytes."
     '(when (plusp prev-high)
-       (let ((conts 0))
-         (declare (type fixnum conts))
-         (loop while (and (> i start)
-                          (< conts 3)
-                          (utf8-cont-p (sb-sys:sap-ref-8 sap (1- i))))
-               do (decf i)
-                  (incf conts))
-         (when (and (> i start)
-                    (>= (sb-sys:sap-ref-8 sap (1- i)) #xc0))
-           (decf i)))))
+       (loop with conts of-type fixnum = 0
+             while (and (> i start)
+                        (< conts 3)
+                        (utf8-cont-p (sb-sys:sap-ref-8 sap (1- i))))
+             do (decf i)
+                (incf conts))
+       (when (and (> i start)
+                  (>= (sb-sys:sap-ref-8 sap (1- i)) #xc0))
+         (decf i))))
 
   #+cons-re-avx512bw
   (defun %utf8-high-nibble-avx512 (v)
@@ -3826,16 +3828,16 @@ them; ERR has a bit for each."
            (prev-high 0))
        (declare (type (unsigned-byte 64) prev-high))
        (sb-sys:with-pinned-objects (luts)
-         (let* ((tsap (sb-sys:vector-sap luts))
-                (t-b1-hi (avx512bw:u8.64-sap-ref tsap 0))
-                (t-b1-lo (avx512bw:u8.64-sap-ref tsap 64))
-                (t-b2-hi (avx512bw:u8.64-sap-ref tsap 128))
-                (nibble (avx512bw:u8.64-broadcast #x0f))
-                (zero-v (avx512bw:u8.64-broadcast 0))
-                (v-e0 (avx512bw:u8.64-broadcast #xe0))
-                (v-f0 (avx512bw:u8.64-broadcast #xf0)))
-           (loop while (<= (+ i 64) end)
-                 do ,(%utf8-block-avx512 fn-name))))
+         (loop with tsap = (sb-sys:vector-sap luts)
+               with t-b1-hi = (avx512bw:u8.64-sap-ref tsap 0)
+               with t-b1-lo = (avx512bw:u8.64-sap-ref tsap 64)
+               with t-b2-hi = (avx512bw:u8.64-sap-ref tsap 128)
+               with nibble = (avx512bw:u8.64-broadcast #x0f)
+               with zero-v = (avx512bw:u8.64-broadcast 0)
+               with v-e0 = (avx512bw:u8.64-broadcast #xe0)
+               with v-f0 = (avx512bw:u8.64-broadcast #xf0)
+               while (<= (+ i 64) end)
+               do ,(%utf8-block-avx512 fn-name)))
        ,(%utf8-kl-rewind)))
 
   (defun %utf8-valid-avx512 (fn-name)
@@ -3916,16 +3918,16 @@ them; ERR has a bit for each."
            (prev-high 0))
        (declare (type (unsigned-byte 32) prev-high))
        (sb-sys:with-pinned-objects (luts)
-         (let* ((tsap (sb-sys:vector-sap luts))
-                (t-b1-hi (avx2:u8.32-sap-ref tsap 0))
-                (t-b1-lo (avx2:u8.32-sap-ref tsap 64))
-                (t-b2-hi (avx2:u8.32-sap-ref tsap 128))
-                (nibble (avx2:u8.32-broadcast #x0f))
-                (zero-v (avx2:u8.32-broadcast 0))
-                (v-df (avx2:u8.32-broadcast #xdf))
-                (v-ef (avx2:u8.32-broadcast #xef)))
-           (loop while (<= (+ i 32) end)
-                 do ,(%utf8-block-avx2 fn-name))))
+         (loop with tsap = (sb-sys:vector-sap luts)
+               with t-b1-hi = (avx2:u8.32-sap-ref tsap 0)
+               with t-b1-lo = (avx2:u8.32-sap-ref tsap 64)
+               with t-b2-hi = (avx2:u8.32-sap-ref tsap 128)
+               with nibble = (avx2:u8.32-broadcast #x0f)
+               with zero-v = (avx2:u8.32-broadcast 0)
+               with v-df = (avx2:u8.32-broadcast #xdf)
+               with v-ef = (avx2:u8.32-broadcast #xef)
+               while (<= (+ i 32) end)
+               do ,(%utf8-block-avx2 fn-name)))
        ,(%utf8-kl-rewind)))
 
   (defun %utf8-valid-avx2 (fn-name)
