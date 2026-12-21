@@ -79,7 +79,10 @@ by the offset of its row plus two."
   (numbers (make-hash-table :test 'equal) :type hash-table)
   ;; bytes scanned and states made since the table was last cleared
   (scanned 0 :type fixnum)
-  (clears 0 :type fixnum))
+  (clears 0 :type fixnum)
+  ;; immutable 64-bit Glushkov NFA used directly for exploding patterns or on overflow
+  (glushkov nil :type (or null glushkov-nfa))
+  (glushkov-active nil :type boolean))
 
 ;;; Byte classes
 
@@ -145,7 +148,11 @@ BACKWARD, the DFA reads from the end of a match.  Each thread needs its own."
       (build-nfa (re-ast regexp) (re-case-fold regexp) (re-utf8 regexp)
                  backward)
     (when nfa
-      (let* ((classes (make-array 256 :element-type '(unsigned-byte 8)))
+      (let* ((gl (unless backward (make-glushkov-nfa regexp)))
+             (prefer (and gl (glushkov-preferred-p (re-ast regexp)
+                                                   (re-case-fold regexp)
+                                                   (re-utf8 regexp))))
+             (classes (make-array 256 :element-type '(unsigned-byte 8)))
              (dfa (%make-line-dfa
                    :nfa nfa
                    :start start
@@ -155,10 +162,14 @@ BACKWARD, the DFA reads from the end of a match.  Each thread needs its own."
                    :table (make-array (min size +dfa-first-size+)
                                       :element-type '(unsigned-byte 32)
                                       :initial-element +dfa-unknown+)
-                   :limit size)))
+                   :limit size
+                   :glushkov gl
+                   :glushkov-active (and prefer t))))
         ;; the rows a DFA begins with must fit, or its first step overruns
         (when (>= size (+ 2 (* (if backward 5 1) (dfa-width dfa))))
           (%clear-states dfa)
+          (when prefer
+            (setf (dfa-window dfa) 2048))
           dfa)))))
 
 ;;; States
@@ -343,7 +354,10 @@ needed again."
                 :width (dfa-width dfa)
                 :numbers (make-hash-table :test 'equal
                                           :size (max 32 (min count +dfa-fork-rows+)))
-                :limit (dfa-limit dfa))))
+                :limit (dfa-limit dfa)
+                :glushkov (dfa-glushkov dfa)
+                :glushkov-active (dfa-glushkov-active dfa)
+                :window (dfa-window dfa))))
     (cond ((> count +dfa-fork-rows+)
            (setf (dfa-table copy)
                  (make-array (min (dfa-limit dfa) +dfa-first-size+)
@@ -571,6 +585,12 @@ if the DFA gave up and cannot tell."
   (declare (type line-dfa dfa)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end))
+  (when (dfa-glushkov-active dfa)
+    (multiple-value-bind (pos next-win)
+        (glushkov-search (the glushkov-nfa (dfa-glushkov dfa))
+                         sap start end (dfa-window dfa))
+      (setf (dfa-window dfa) next-win)
+      (return-from dfa-search pos)))
   (let ((from start))
     (declare (type fixnum from))
     (loop
@@ -584,6 +604,13 @@ if the DFA gave up and cannot tell."
           (declare (type fixnum at))
           (incf (dfa-scanned dfa) (max 0 (- at from)))
           (unless entry
+            (let ((gl (dfa-glushkov dfa)))
+              (when gl
+                (setf (dfa-glushkov-active dfa) t)
+                (multiple-value-bind (pos next-win)
+                    (glushkov-search gl sap from end (max 2048 size))
+                  (setf (dfa-window dfa) next-win)
+                  (return pos))))
             (return nil))
           (when (= (the fixnum entry) +dfa-match+)
             (setf (dfa-window dfa) +dfa-first-window+)

@@ -46,6 +46,7 @@
                              (src "regex-jit")
                              (src "regex-vm")
                              (src "regex-nfa")
+                             (src "regex-glushkov")
                              (src "regex-dfa")
                              (src "regex-teddy")
                              (src "regex-set")

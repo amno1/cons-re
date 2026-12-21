@@ -155,6 +155,10 @@
    #:fork-line-dfa
    #:dfa-search
    #:dfa-certain-p
+   #:glushkov-nfa
+   #:make-glushkov-nfa
+   #:glushkov-preferred-p
+   #:glushkov-search
    #:suffix-check
    #:make-suffix-check
    #:fork-suffix-check
