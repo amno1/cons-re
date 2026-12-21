@@ -11,13 +11,15 @@ everything needed by the matchers: bytecode for the VM, the syntax tree, machine
 code from the JIT if there is any, and a prefilter that can skip most of the
 text without running a matcher at all.
 
-A search works in two steps. First the prefilter finds a place where a match
-could start, using AVX-512, AVX2, or 64-bit SWAR when it can. Then the JIT code
-or, if there is none, the VM tries to match at that place. Bulk scanning of
-whole files (what `cons-grep` does) takes a different path: a lazy DFA—backed
-by a 64-bit bit-parallel Glushkov NFA for patterns that would blow up subset
-construction—finds the next matching line, and the VM or JIT runs only on that
-line if the caller asks for the exact match and its groups.
+A standard search (search-sap or search-ub8) finds the exact leftmost match and
+its capture groups in two steps: first the prefilter finds candidate start
+positions using AVX-512, AVX2, or 64-bit SWAR when it can, and then the JIT or
+VM tries to match at each candidate. When a caller only needs to know which
+lines in a multi-line buffer match (as cons-grep often does), cons-re also
+provides line-oriented bulk scanners—a lazy DFA backed by a 64-bit Glushkov NFA,
+SIMD line counters, and Aho-Corasick/Teddy string sets—that skip capture
+tracking and scan straight across newlines in linear time, leaving the JIT or VM
+to run only on matching lines that need confirmation or exact match spans.
 
 All matching runs directly on bytes in memory, either an octet vector or a
 `system-area-pointer`. Nothing is copied, so a memory-mapped file is searched
@@ -124,33 +126,109 @@ sets** (`make-string-set`, `make-regexp-string-set`, and `string-set-next` in
 automaton with six-lane scanning, handing medium-sized literal sets off to the
 sixteen-bucket fat Teddy scanner in `regex-teddy.cl`.
 
+Sed and Grep have different needs from a regex engine. Serving both is the main
+reason for the complexity and results in basically two different engines under
+the same interface.
+
+Grep is overwhelmingly a boolean line filter over large contiguous buffers. Most
+invocations only need to know whether a line matches at all, not where the match
+starts or ends, and never expose capture groups. That lets cons-grep scan
+straight across newlines in multi-kilobyte windows with line-dfa (backed by the
+64-bit Glushkov NFA), bypass matching altogether with make-line-counter or
+string-set, and drop down to search-sap only when a line needs confirmation
+(non-ASCII or back-references) or exact match spans for -o, --color, -w, or -x.
+
+Sed has almost the opposite profile. Its central operation (s///) requires exact
+leftmost-longest match offsets (:longest t or :posix t), capture registers
+(\1–\9) for substitutions, repeated scanning within the same line (g), and
+multi-line pattern spaces (N, D, P with :multiline t) where newlines are
+ordinary characters rather than hard reset boundaries. Even when a script only
+filters addresses (/pat/d, /pat/p), commands are chained per line over a mutable
+pattern space, so per-match startup latency and zero-allocation execution matter
+far more than 64 KiB cross-line windowing.
+
+In practice, cons-re consists of two parts (or engines), one for each tool:
+cons-grep lives in the bulk, newline-delimited scanners (line-dfa, Glushkov NFA,
+make-suffix-check, make-line-counter, string-set, and required-string-position),
+trading away start offsets and captures for linear-time multi-lane throughput,
+while cons-sed lives in search-sap and match-sap (prefilter, x86-64 JIT, and
+zero-consing VM) for exact spans, captures, and POSIX longest-match semantics,
+alongside the SIMD byte kernels (simd-replace-u8-sap, simd-translit-range-sap)
+for fast s/// and y/// paths.
+
+The glue between is a syntax tree which acts as an IR language. I would
+definitely like to skip it, if someone has a suggest how, let me know it.
+
+There is no dedicated AST struct or file for it. The syntax tree is just nested
+Lisp lists tagged with keywords (:seq, :alt, :group, :repeat, :char, :any, :set,
+:syntax, :not-syntax, :assert, :backref, and :empty). Parse-regexp in
+regex-parse.cl builds it from the pattern's character codes, and compile-regexp
+stores the resulting tree in the ast slot (re-ast) of compiled-regexp (defined
+in regex.cl).
+
+If cons-re only had a single backtracking VM, regex-parse.cl could emit bytecode
+directly in one pass and skip the tree. The tree is kept because one
+parsed pattern feeds several different backends, some of them lazily long after
+compile-regexp returns: 
+
+- Dialect isolation happens once: all BRE vs. ERE vs. --posix rules (backslash
+escaping, anchor context, interval syntax, and GNU extensions) are resolved in
+regex-parse.cl, so nothing downstream has to care which syntax the user typed.
+
+- Multiple engines compile from the same tree. Regex-compile.cl lowers re-ast
+into 32-bit VM bytecode and %lead-run; regex-nfa.cl compiles re-ast into the
+Thompson NFA; regex-glushkov.cl compiles re-ast via Berry–Sethi with
+right-nested {m,n} unrolling; and regex-set.cl inspects re-ast (unwrap-top-alt)
+to extract multi-literal string sets. None of the bulk scanners (line-dfa,
+Glushkov, string-set) are built during compile-regexp unless the caller asks for
+them, so keeping re-ast avoids re-parsing the pattern string.
+
+- Tree transforms and structural analysis are trivial on s-expressions and ugly
+on bytecode. Reversing a pattern for backward DFAs (%reversed in regex-nfa.cl)
+is a ten-line recursive walk over re-ast. The same goes for first-set, :literal
+/ :lead-cs-literal / :teddy prefilters, required-codes, build-eol-suffix,
+%set-run-counter, regexp-repeats-p, regexp-every-line-p, and
+glushkov-preferred-p. Recovering nested alternations, bounded repeats, or
+reversed sequences from flattened VM jumps and counter opcodes would be more
+code and more fragile.
+
+In short, re-ast is the shared IR of the library. It is relatively small to
+build (plain cons cells), cheap to keep on compiled-regexp, and keeps the VM,
+prefilters, lazy DFA, backward DFAs, Glushkov NFA, and string sets decoupled
+from each other and from BRE/ERE syntax.
+
+I am not overly happy over walking ASTs, but I am not sure how otherwise to
+decouple these things. It is a classical compiler technique, which I was never
+really fond of, if you have a suggestion for a better IR I am open for
+suggestions.
+
 ## Files, by part
 
-The package, exports, and compile-time AVX-512BW mask check live in
-`packages.cl`, supported by error conditions and UTF-8 decoding in `base.cl`
-and bit-counting helpers (`fpopcount`, `ftzcnt`) in `popcount.cl`. Core engine
+You will find the package, exports, and compile-time AVX-512BW mask in
+`packages.cl`. Error conditions and UTF-8 decoding is in `base.cl` and
+bit-counting helpers (`fpopcount`, `ftzcnt`) in `popcount.cl`. Core engine
 types—opcodes, charsets, `ascii-set`, `re-prefilter`, `compiled-regexp`, and
-`cached-compile-regexp`—are defined in `regex.cl`, alongside `regex-tables.cl`,
-which holds the non-ASCII character class tables generated from glibc by
-`tools/gen-classes.lisp` (do not edit it by hand).
+`cached-compile-regexp` - are defined in `regex.cl`, alongside
+`regex-tables.cl`, which holds the non-ASCII character class tables generated
+from glibc by `tools/gen-classes.lisp` (do not edit it by hand).
 
 The front end in `regex-parse.cl` parses BRE and ERE patterns with GNU
 extensions into a syntax tree. `regex-compile.cl` lowers that tree into 32-bit
 bytecode and constants, collapses mutually exclusive greedy loops into
 non-backtracking skip instructions, and exposes `compile-regexp`.
-`regex-prefilter.cl` analyzes the syntax tree to build the fastmap, pick a
+`regex-prefilter.cl` analyzes that syntax tree to build the fastmap, pick a
 prefilter, find any required literal, and recognize single-run charset patterns
 and end-of-line suffixes.
 
 All low-level vectorized memory operations live in `regex-simd.cl`: forward and
-backward byte, literal, nibble-LUT, and Teddy searches, byte counting,
-in-place byte replacement and swapping (`simd-replace-u8-sap`,
-`simd-swap-u8-sap`), range transliteration, bit-parallel leading-charset run
-filtering (`simd-find-lead-byte-sap-forward`), bulk Keiser–Lemire UTF-8
-validation (`utf8-valid-end` and `utf8-valid-sap-p`, with ASCII fast-skip),
+backward byte, literal, nibble-LUT, and Teddy searches, byte counting, in-place
+byte replacement and swapping (`simd-replace-u8-sap`, `simd-swap-u8-sap`), range
+transliteration, bit-parallel leading-charset run filtering
+(`simd-find-lead-byte-sap-forward`), bulk Keiser–Lemire UTF-8 validation
+(`utf8-valid-end` and `utf8-valid-sap-p`, with ASCII fast-skip),
 `prefilter-candidate-sap`, and the line counters. Every kernel emits all
-compiled tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) at compile time and
-dispatches at run time via CPUID.
+compiled tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) at compile time (a place
+where Lisp macros comes handy). The dispatch is done at run time via CPUID.
 
 On x86-64 Linux, `regex-jit.cl` emits native machine code directly into
 executable pages and invokes it through a custom SBCL VOP. `regex-vm.cl`
@@ -158,14 +236,15 @@ provides the zero-consing backtracking VM that defines the reference semantics,
 along with `search-sap`, `match-sap`, `search-ub8`, `match-ub8`, and
 `required-string-position`.
 
-Bulk line-oriented automata occupy four files: `regex-nfa.cl` builds the
+Bulk of the line-oriented automata is in four files: `regex-nfa.cl` builds the
 Thompson NFA, `regex-glushkov.cl` compiles and runs the 64-bit bit-parallel
 Glushkov NFA, `regex-dfa.cl` implements the lazy line DFA (coordinating both
 automata), and `regex-suffix.cl` implements the reverse-DFA suffix filter.
 Multi-string matching is split between `regex-teddy.cl` (fat Teddy) and
-`regex-set.cl` (Aho-Corasick string sets). For inspection and debugging,
-`regex-disasm.cl` provides `disassemble-regexp`, which prints a compiled
-regexp's bytecode and metadata as text.
+`regex-set.cl` (Aho-Corasick string sets).
+
+For inspection and debugging, `regex-disasm.cl` provides `disassemble-regexp`,
+which prints a compiled regexp's bytecode and metadata as text.
 
 For the exact details of load order see the cons-re.asd system.
 
@@ -183,11 +262,11 @@ filter across AVX-512, AVX2, and 32-byte batched SWAR so non-matching candidates
 never drop into scalar verification.
 
 SIMD backend selection happens at run time rather than compile time. All
-available tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) are compiled into the
-image, and the active tier is detected via CPUID, cached in `*simd-tier*`, and
+available paths (`:avx512`, `:avx2`, `:swar`, `:scalar`) are compiled into the
+image, and the active path is detected via CPUID, cached in `*simd-tier*`, and
 reset on SBCL save/init hooks so saved cores remain portable across CPUs. Setting
-`CONS_RE_NO_SIMD=1` selects the portable 64-bit `:swar` tier,
-`CONS_RE_SIMD=avx512|avx2|swar|scalar` forces a specific tier, and
+`CONS_RE_NO_SIMD=1` selects the portable 64-bit `:swar` path,
+`CONS_RE_SIMD=avx512|avx2|swar|scalar` forces a specific path, and
 `CONS_RE_NO_JIT=1` disables native code generation. From Lisp,
 `*regex-simd-backend*` and `*regex-jit-enabled*` control the same behavior.
 
