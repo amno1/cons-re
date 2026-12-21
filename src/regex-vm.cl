@@ -1105,6 +1105,13 @@ such string."
                  prefilter
                  (re-required regexp))))
     (cond ((not pf) nil)
+          ((eq kind :lead-cs-literal)
+           (let ((found (if (< from stop)
+                            (the fixnum
+                                 (%candidate-lead-forward pf sap from (1- stop) stop))
+                            -1)))
+             (declare (type fixnum found))
+             (if (< found 0) stop found)))
           ((eq kind :teddy)
            (let ((found (the fixnum
                              (simd-find-teddy-sap-forward

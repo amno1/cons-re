@@ -521,34 +521,39 @@ The result may be BITS itself, so do not change it."
               (ascii-set-add out twin)))))))
 
 (defun lead-cs-literal-prefilter (items case-fold utf8 delim)
-  "Return a :lead-cs-literal prefilter if ITEMS are optional leading assertions,
-a run of one ASCII set, a string, and then more (e.g. [a-z]+= or \\b[a-z]+ing\\b).
-Else return nil."
+  "Return a :lead-cs-literal prefilter if ITEMS are optional leading word
+assertions, a run of one ASCII set (bounded or unbounded), a string, and then
+more (e.g. [a-z]+= or \\b[a-z]+ing\\b or [a-z]{20}x).  Else return nil."
   ;; A match has the string, and before it a run of the set that is at least
-  ;; LEAD-MIN long.  So we look for the string, and see how far the run goes
-  ;; back from it.  That is cheaper than looking for the run, which most
-  ;; text has a lot of.  The set must not take the line delimiter, so that the
-  ;; run stays in one line.
+  ;; LEAD-MIN long (and at most LEAD-MAX when non-negative).  So we look for
+  ;; the string, and see how far the run goes back from it.  That is cheaper
+  ;; than looking for the run, which most text has a lot of.  The set must not
+  ;; take the line delimiter, so that the run stays in one line.
   (loop while (and (consp items)
                    (consp (first items))
                    (or (eq (first (first items)) :empty)
                        (and (eq (first (first items)) :assert)
-                            (member (second (first items)) '(:wordbound :wordbeg)))))
+                            (member (second (first items))
+                                    '(:wordbound :wordbeg)))))
         do (pop items))
   (let ((cs nil)
         (lead-min 0)
+        (lead-max -1)
         (rest nil))
     (cond
-      ;; ERE [cs]+ or [cs]{k,} (min >= 1, unbounded max)
+      ;; [cs]+, [cs]*, [cs]{k}, [cs]{m,n}, [cs]{k,}
       ((and (consp items)
             (consp (first items))
             (eq (first (first items)) :repeat)
             (consp (second (first items)))
             (eq (first (second (first items))) :set)
-            (>= (repeat-min (first items)) 1)
-            (< (repeat-max (first items)) 0))
+            (>= (repeat-min (first items)) 0)
+            (or (< (repeat-max (first items)) 0)
+                (and (>= (repeat-max (first items)) (repeat-min (first items)))
+                     (plusp (repeat-max (first items))))))
        (setf cs (second (second (first items)))
              lead-min (repeat-min (first items))
+             lead-max (repeat-max (first items))
              rest (rest items)))
       ;; BRE [cs][cs]*
       ((and (consp items) (consp (cdr items))
@@ -562,6 +567,7 @@ Else return nil."
                                    (second (second (second items)))))
        (setf cs (second (first items))
              lead-min 1
+             lead-max -1
              rest (cddr items))))
     (when (and cs rest (char-item-p (first rest))
                (not (cs-negated cs))
@@ -589,6 +595,8 @@ Else return nil."
                                              :rare-a rare-a
                                              :rare-b rare-b
                                              :lead-min lead-min
+                                             :lead-max lead-max
+                                             :lead-cr (%positive-run bits delim)
                                              :case-fold case-fold)))
                   (setf (pf-lead-lo pf) (ascii-set-lo bits)
                         (pf-lead-hi pf) (ascii-set-hi bits))

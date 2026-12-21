@@ -476,6 +476,8 @@ and HI for the others."
   (lead-lo 0 :type (unsigned-byte 64))
   (lead-hi 0 :type (unsigned-byte 64))
   (lead-min 0 :type fixnum)
+  (lead-max -1 :type fixnum)
+  (lead-cr nil)
   (lut-wide nil)
   ;; Teddy multi-literal nibble tables (128 bytes each: lo x4, hi x4)
   (teddy-wide0 nil :type (or null (simple-array (unsigned-byte 8) (128))))
