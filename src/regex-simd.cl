@@ -1021,11 +1021,23 @@ the first one where a literal is."
                   ,@(when (plusp width)
                       `((cond
                           ((and wide2 wide1 (>= min-len 3))
-                           ,(%teddy-triple-search tier fn-name width))
+                           ,(%teddy-triple-search tier fn-name width)
+                           ,@(when (and (eq tier :avx512)
+                                        (member :avx2 (compiled-tiers :shuffle-only t)))
+                               `((when (>= (the fixnum (- (min limit (- stop 2)) i)) 32)
+                                   ,(%teddy-triple-search :avx2 fn-name 32)))))
                           ((and wide1 (>= min-len 2))
-                           ,(%teddy-pair-search tier fn-name width))
+                           ,(%teddy-pair-search tier fn-name width)
+                           ,@(when (and (eq tier :avx512)
+                                        (member :avx2 (compiled-tiers :shuffle-only t)))
+                               `((when (>= (the fixnum (- (min limit (- stop 1)) i)) 32)
+                                   ,(%teddy-pair-search :avx2 fn-name 32)))))
                           (t
-                           ,(%teddy-single-search tier fn-name width)))))
+                           ,(%teddy-single-search tier fn-name width)
+                           ,@(when (and (eq tier :avx512)
+                                        (member :avx2 (compiled-tiers :shuffle-only t)))
+                               `((when (>= (the fixnum (- limit i)) 32)
+                                   ,(%teddy-single-search :avx2 fn-name 32))))))))
                   (loop while (< i limit)
                         do (when (and (teddy-first-byte-p wide0 (sb-sys:sap-ref-8 sap i))
                                       (teddy-match-at-sap sap i literals stop case-fold by-first))
@@ -1081,7 +1093,7 @@ bytes to candidate literal vectors."
     "Scan [low, limit] right-to-left in WIDTH-byte chunks while keeping
 load positions <= stop - (width + extra), leaving unchecked [low, rem-limit]
 for the scalar tail."
-    `(let ((pos (min (the fixnum (- (1+ limit) ,width))
+    `(let ((pos (min (the fixnum (- (1+ rem-limit) ,width))
                      (the fixnum (- stop ,(+ width extra))))))
        (declare (type fixnum pos))
        (loop while (>= pos low)
@@ -1170,14 +1182,24 @@ for the scalar tail."
                   (when (< limit low)
                     (return-from ,fn-name -1))
                   ,@(when (plusp width)
-                      `((when (and wide0 (>= (the fixnum (- (1+ limit) low)) ,width))
+                      `((when (and wide0 (>= (the fixnum (- (1+ rem-limit) low)) ,width))
                           (cond
                             ((and wide2 wide1 (>= ml 3))
                              ,(%teddy-backward-triple-search tier fn-name width))
                             ((and wide1 (>= ml 2))
                              ,(%teddy-backward-pair-search tier fn-name width))
                             (t
-                             ,(%teddy-backward-single-search tier fn-name width))))))
+                             ,(%teddy-backward-single-search tier fn-name width))))
+                        ,@(when (and (eq tier :avx512)
+                                     (member :avx2 (compiled-tiers :shuffle-only t)))
+                            `((when (and wide0 (>= (the fixnum (- (1+ rem-limit) low)) 32))
+                                (cond
+                                  ((and wide2 wide1 (>= ml 3))
+                                   ,(%teddy-backward-triple-search :avx2 fn-name 32))
+                                  ((and wide1 (>= ml 2))
+                                   ,(%teddy-backward-pair-search :avx2 fn-name 32))
+                                  (t
+                                   ,(%teddy-backward-single-search :avx2 fn-name 32))))))))
                   (if wide0
                       (loop for cand of-type fixnum from rem-limit downto low
                             when (and (teddy-first-byte-p wide0 (sb-sys:sap-ref-8 sap cand))
