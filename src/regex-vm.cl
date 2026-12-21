@@ -1110,7 +1110,8 @@ such string."
                              (simd-find-teddy-sap-forward
                               sap from stop (pf-lit pf) (pf-teddy-wide0 pf)
                               (pf-teddy-wide1 pf) (pf-teddy-min-len pf)
-                              (pf-case-fold pf)))))
+                              (pf-case-fold pf)
+                              (pf-teddy-wide2 pf) (pf-teddy-by-first pf)))))
              (if (< found 0) stop found)))
           (t
            (let* ((literal (the ub8-vector (pf-lit pf)))

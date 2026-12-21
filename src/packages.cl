@@ -50,6 +50,7 @@
    (#:avx512bw #:sb-simd-avx512bw))
   (:export
    #:%broadcast-8
+   #:%broadcast-8/tier
    #:%call-regex-jit
    #:%next-start
    #:make-ending-dfa
@@ -60,17 +61,41 @@
    #:string-set-match
    #:string-set-next
    #:line-end-search
+   #:%and-8/tier
    #:%cr-match-mask
+   #:%cr-match-mask/tier
    #:%cr-scalar-match-p
    #:%load-8
+   #:%load-8/tier
    #:%lut-mask
+   #:%lut-mask/tier
    #:%mask-8=
+   #:%mask-8=/tier
+   #:%mask-range-8/tier
    #:%match-in-sap-raw
    #:%match-sap
    #:%nonascii-mask-8
+   #:%nonascii-mask-8/tier
+   #:%or-8/tier
    #:%regex-jit-enabled-p
+   #:%swar-add-u8
+   #:%swar-msb-to-full-mask
+   #:%swar-utf8-syntax-ascii-mask
+   #:%tier-fn-name
+   #:*simd-tier*
+   #:compiled-tiers
+   #:define-tiered-dispatch
+   #:detect-simd-tier
+   #:simd-tier
+   #:tier-all-lanes-mask
+   #:tier-lane-shift
+   #:tier-mask-bits
+   #:tier-shuffle-p
+   #:tier-width
+   #:+re-anychar+
    #:+re-exactn+
    #:+re-max-regnum+
+   #:+re-skip-anychar+
    #:+re-skip-charset+
    #:+re-succeed+
    #:build-charset-run
@@ -92,6 +117,7 @@
    #:cr-lut-wide
    #:cr-span0
    #:cr-span1
+   #:cr-swar-syntax
    #:cr-utf8-syntax
    #:cr-class-mask
    #:charset-in-classes-p
@@ -173,6 +199,7 @@
    #:make-line-counter
    #:simd-find-u8-ub8-forward
    #:simd-replace-u8-sap
+   #:simd-swap-u8-sap
    #:simd-translit-range-sap
    #:u32-vector
    #:ub8-vector

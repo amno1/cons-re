@@ -75,22 +75,35 @@
 
 (defun rarest-two (bytes)
   "Return the indices of the two least common bytes of BYTES, a list or a byte
-vector.  A search for a string can look for these two first."
+vector, preferring distinct bytes on frequency ties."
   (let ((index -1)
         (first -1)
+        (first-code -1)
         (first-frequency most-positive-fixnum)
         (second -1)
+        (second-code -1)
         (second-frequency most-positive-fixnum))
-    (declare (type fixnum index first first-frequency second second-frequency))
+    (declare (type fixnum index first first-code first-frequency
+                   second second-code second-frequency))
     (flet ((consider (item)
-             (let ((frequency (character-frequency
-                               (if (characterp item) (char-code item) item))))
+             (let* ((code (if (characterp item) (char-code item) item))
+                    (frequency (character-frequency code)))
+               (declare (type fixnum code frequency))
                (incf index)
                (cond ((< frequency first-frequency)
-                      (shiftf second first index)
-                      (shiftf second-frequency first-frequency frequency))
-                     ((< frequency second-frequency)
+                      (when (or (< second 0) (/= code first-code))
+                        (setf second first
+                              second-code first-code
+                              second-frequency first-frequency))
+                      (setf first index
+                            first-code code
+                            first-frequency frequency))
+                     ((or (< frequency second-frequency)
+                          (and (= frequency second-frequency)
+                               (= second-code first-code)
+                               (/= code first-code)))
                       (setf second index
+                            second-code code
                             second-frequency frequency))))))
       (declare (dynamic-extent #'consider))
       (map nil #'consider bytes))
@@ -236,6 +249,22 @@ the eight buckets in turn, or if RUNS, in runs of strings next to each other."
                (add-byte (- b 32))))
         finally (return (widen-nibble-luts lo hi))))
 
+(defun teddy-by-first-table (literals case-fold)
+  "Group LITERALS (sequence of UB8-VECTORs) by first byte."
+  (let ((by-first (make-array 256 :initial-element nil)))
+    (map nil
+         (lambda (literal)
+           (declare (type ub8-vector literal))
+           (let ((byte (aref literal 0)))
+             (push literal (svref by-first byte))
+             (when (and case-fold (<= 97 byte 122))
+               (push literal (svref by-first (- byte 32))))))
+         literals)
+    (dotimes (byte 256 by-first)
+      (setf (svref by-first byte)
+            (coerce (nreverse (the list (svref by-first byte)))
+                    'simple-vector)))))
+
 (defun teddy-prefilter (ast case-fold utf8)
   "Return a :teddy prefilter if AST is a choice between 2 to 16 strings, else
 nil.  Every branch has to begin with a string."
@@ -259,12 +288,16 @@ nil.  Every branch has to begin with a string."
                                               (length (the ub8-vector v))))))
                  (wide0 (teddy-fill-pos-tables vec 0 case-fold))
                  (wide1 (when (>= min-len 2)
-                          (teddy-fill-pos-tables vec 1 case-fold))))
+                          (teddy-fill-pos-tables vec 1 case-fold)))
+                 (wide2 (when (>= min-len 3)
+                          (teddy-fill-pos-tables vec 2 case-fold))))
             (make-re-prefilter :kind :teddy
                                :offset 0
                                :lit vec
                                :teddy-wide0 wide0
                                :teddy-wide1 wide1
+                               :teddy-wide2 wide2
+                               :teddy-by-first (teddy-by-first-table vec case-fold)
                                :teddy-min-len min-len
                                :case-fold case-fold)))))))
 
@@ -488,14 +521,20 @@ The result may be BITS itself, so do not change it."
               (ascii-set-add out twin)))))))
 
 (defun lead-cs-literal-prefilter (items case-fold utf8 delim)
-  "Return a :lead-cs-literal prefilter if ITEMS are a run of one set, a
-string, and then more, where the string does not begin with a byte of the
-set, as in [a-z]+=[0-9]+.  Else return nil."
+  "Return a :lead-cs-literal prefilter if ITEMS are optional leading assertions,
+a run of one ASCII set, a string, and then more (e.g. [a-z]+= or \\b[a-z]+ing\\b).
+Else return nil."
   ;; A match has the string, and before it a run of the set that is at least
   ;; LEAD-MIN long.  So we look for the string, and see how far the run goes
   ;; back from it.  That is cheaper than looking for the run, which most
   ;; text has a lot of.  The set must not take the line delimiter, so that the
   ;; run stays in one line.
+  (loop while (and (consp items)
+                   (consp (first items))
+                   (or (eq (first (first items)) :empty)
+                       (and (eq (first (first items)) :assert)
+                            (member (second (first items)) '(:wordbound :wordbeg)))))
+        do (pop items))
   (let ((cs nil)
         (lead-min 0)
         (rest nil))
@@ -540,7 +579,9 @@ set, as in [a-z]+=[0-9]+.  Else return nil."
                  (b0 (aref vec 0)))
             (when (and (not (ascii-set-empty-p bits))
                        (not (ascii-set-member-p bits delim))
-                       (not (ascii-set-member-p bits b0)))
+                       (or (not (ascii-set-member-p bits b0))
+                           (>= (length vec) 2)
+                           (> (ascii-set-count bits) 4)))
               (multiple-value-bind (rare-a rare-b) (rarest-two vec)
                 (let ((pf (make-re-prefilter :kind :lead-cs-literal
                                              :offset 0
@@ -648,6 +689,9 @@ keep them in it.  Return REGEXP."
   (b1 0 :type (unsigned-byte 8))
   (delim 10 :type (unsigned-byte 8))
   (lut-wide nil :type (or null (simple-array (unsigned-byte 8) (128))))
+  ;; Non-NIL when an ASCII-only :pos-lut / :neg-lut matches a SWAR syntax mask
+  ;; (:word, :not-word, :space, :not-space).
+  (swar-syntax nil :type (member nil :word :not-word :space :not-space))
   ;; Non-NIL for UTF-8 \w+, \W+, \s+, \S+: :word, :not-word, :space, :not-space
   (utf8-syntax nil :type (member nil :word :not-word :space :not-space
                                  :classes :not-classes))
@@ -829,7 +873,38 @@ does not go over the line delimiter LINE-DELIM."
         (or (%build-utf8-syntax-run regexp line-delim)
             (%build-utf8-classes-run regexp line-delim)))))
 
-(defun %lut-run (kind set line-delim)
+(defun %ascii-word-set ()
+  (let ((set (make-ascii-set)))
+    (dotimes (code 128 set)
+      (when (word-code-p code nil)
+        (ascii-set-add set code)))))
+
+(defun %ascii-space-set ()
+  (let ((set (make-ascii-set)))
+    (dotimes (code 128 set)
+      (when (space-code-p code nil)
+        (ascii-set-add set code)))))
+
+(defun %detect-swar-syntax (bits negated-p line-delim)
+  "Return :WORD, :NOT-WORD, :SPACE, or :NOT-SPACE if the ASCII-only run defined
+by BITS and NEGATED-P (stopping at LINE-DELIM) matches a SWAR syntax mask."
+  (declare (type ascii-set bits)
+           (type (unsigned-byte 8) line-delim))
+  (if negated-p
+      (let ((stops (ascii-set-with bits line-delim)))
+        (cond ((ascii-set= stops (ascii-set-with (%ascii-word-set) line-delim))
+               :not-word)
+              ((ascii-set= stops (ascii-set-with (%ascii-space-set) line-delim))
+               :not-space)
+              (t nil)))
+      (let ((match (ascii-set-without bits line-delim)))
+        (cond ((ascii-set= match (ascii-set-without (%ascii-word-set) line-delim))
+               :word)
+              ((ascii-set= match (ascii-set-without (%ascii-space-set) line-delim))
+               :space)
+              (t nil)))))
+
+(defun %lut-run (kind set line-delim &optional swar-syntax)
   "Return a CHARSET-RUN of KIND that tells the bytes of the ASCII-SET SET with
 a table."
   (declare (type ascii-set set)
@@ -837,7 +912,8 @@ a table."
   (multiple-value-bind (low high) (build-nibble-luts set)
     (make-charset-run :kind kind
                       :delim line-delim
-                      :lut-wide (widen-nibble-luts low high))))
+                      :lut-wide (widen-nibble-luts low high)
+                      :swar-syntax swar-syntax)))
 
 (defun %positive-run (bits line-delim)
   "Return the CHARSET-RUN of the ASCII bytes BITS, or nil if there are none
@@ -857,7 +933,8 @@ table."
                  (make-charset-run :kind :range2
                                    :lo0 lo0 :span0 span0 :lo1 lo1 :span1 span1
                                    :delim line-delim)))
-          (%lut-run :pos-lut match-bits line-delim)))))
+          (%lut-run :pos-lut match-bits line-delim
+                    (%detect-swar-syntax bits nil line-delim))))))
 
 (defun %stop-bytes (bits line-delim)
   "Return the bytes of BITS and LINE-DELIM, least first."
@@ -886,7 +963,8 @@ if there are no more, or one range, else a table."
           (and lo0
                (make-charset-run :kind :neg-range :lo0 lo0 :span0 span0
                                  :delim line-delim)))
-        (%lut-run :neg-lut (ascii-set-with bits line-delim) line-delim))))
+        (%lut-run :neg-lut (ascii-set-with bits line-delim) line-delim
+                  (%detect-swar-syntax bits t line-delim)))))
 
 (defun %charset-run-from-bits (bits negated-p line-delim)
   "Return the CHARSET-RUN of the ASCII BITS, or of the bytes that are not in

@@ -480,6 +480,8 @@ and HI for the others."
   ;; Teddy multi-literal nibble tables (128 bytes each: lo x4, hi x4)
   (teddy-wide0 nil :type (or null (simple-array (unsigned-byte 8) (128))))
   (teddy-wide1 nil :type (or null (simple-array (unsigned-byte 8) (128))))
+  (teddy-wide2 nil :type (or null (simple-array (unsigned-byte 8) (128))))
+  (teddy-by-first nil :type (or null simple-vector))
   (teddy-min-len 0 :type fixnum)
   (case-fold nil :type boolean))
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
