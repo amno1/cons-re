@@ -8,15 +8,15 @@ This library was developed with heavy assistance from multiple LLMs, then review
 
 `cons-re` supports BRE and ERE in either GNU syntax or strict POSIX mode (`:posix`), with optional longest-match semantics (`:longest`), case folding, capture groups, and back-references. It is UTF-8 aware and uses POSIX character class tables generated from glibc's `C.UTF-8` locale.
 
-Matching operates directly on bytes in memory—through either an octet vector or a `system-area-pointer`—so files can be memory-mapped and searched in place without copying. 
+Matching operates directly on bytes in memory—through either an octet vector or a `system-area-pointer` so files can be memory-mapped and searched in place without copying.
 
 Like other modern regex engines, this is a combination of different techniques: a zero-consing bytecode VM in Lisp, a Thompson NFA, a lazy line DFA, a 64-bit bit-parallel Glushkov NFA, and an x86-64 JIT compiler. Prefilters scan ahead for rare bytes, required literals, bounded or unbounded leading character-class runs, and multi-literal alternations (Teddy) using AVX-512, AVX2, or portable 64-bit SWAR kernels.
 
-For a map of the source, with the files that make up each part and flowcharts of how a search runs, see [docs/overview.md](docs/overview.md).
+For more details about the architecture and the source, wich files make up each part and flowcharts of how a search runs, see [docs/overview.md](docs/overview.md).
 
 ## Requirements and loading
 
-`cons-re` targets SBCL with `sb-simd`. You will also `[character-classes](https://github.com/amno1/character-classes)` library. All compiled SIMD and SWAR kernels are emitted into the binary and selected at run time via CPUID: AVX-512 is used when SBCL provides AVX-512BW mask operations (as in the `[sbcl-512](https://github.com/amno1/sbcl/actions)` fork), stock SBCL on x86-64 uses AVX2, and builds without SIMD fall back to portable 64-bit SWAR on little-endian hosts (or scalar code otherwise). The native JIT compiler is currently x86-64 Linux only; other platforms fall back to the Lisp VM (much slower). Patches for other architectures are welcome.
+`cons-re` targets SBCL with `sb-simd`. You will also need `[character-classes](https://github.com/amno1/character-classes)` library. All compiled SIMD and SWAR kernels are emitted into the binary and selected at run time via CPUID: AVX-512 is used when SBCL provides AVX-512BW mask operations (as in the `[sbcl-512](https://github.com/amno1/sbcl/actions)` fork), stock SBCL on x86-64 uses AVX2. Builds without SIMD fall back to portable 64-bit SWAR on little-endian hosts (or scalar code otherwise). The native JIT compiler is currently x86-64 Linux only; other platforms fall back to the Lisp VM (much slower). Patches for other architectures are welcome.
 
 Clone this repository and `character-classes` somewhere ASDF can find them, then load the system:
 
@@ -42,7 +42,7 @@ Clone this repository and `character-classes` somewhere ASDF can find them, then
 
 `search-ub8` returns the byte offset where the first match begins, or `nil` if there is no match. The register vector stores start/end pairs: the full match first, followed by each capture group in order, with `-1` in both slots for any group that did not match. All positions are byte offsets rather than character indices. Input is decoded as UTF-8 unless `:utf8 nil` is given (in which case one byte is one character), so convert Lisp strings to octets before searching.
 
-After the compiled regexp and the buffer, `search-ub8` takes `start limit beg end stop registers`. The search tries match starts from `start` through `limit`, moving forward when `start <= limit` and backward (to the rightmost match start) when `start > limit`. The `beg` and `end` bounds mark the edges of the text for anchors such as `^`, `$`, and `\b`. A match cannot extend past `stop`, which may be less than `end`; any bytes between `stop` and `end` are inspected only as lookahead context for `\b`, `\<`, and `\>`, as in Emacs.
+After the compiled regexp and the buffer, `search-ub8` takes `start limit beg end stop registers`. The search looks for a match starting between start and limit (inclusive), scanning forward when start <= limit and backward to find the rightmost match when start > limit. The `beg` and `end` bounds mark the edges of the text for anchors such as `^`, `$`, and `\b`. A match cannot extend past `stop`, which may be less than `end`; any bytes between `stop` and `end` are inspected only as lookahead context for `\b`, `\<`, and `\>`, as in Emacs.
 
 If you only want to test at one position without scanning, call `match-ub8`. It attempts a match at `start` and returns the match end offset, or `nil` if it fails—so `ab` matches `"xab"` at `1` but not at `0`. For zero-copy searches over `mmap`-ed files or pinned buffers, `search-sap` and `match-sap` take a `system-area-pointer` instead of an octet vector, provided the underlying memory stays pinned for the duration of the call.
 
