@@ -10,6 +10,8 @@ This library was developed with heavy assistance from multiple LLMs, then review
 
 Matching operates directly on bytes in memory—through either an octet vector or a `system-area-pointer`—so files can be memory-mapped and searched in place without copying. Behind a single interface sit a bytecode VM in Lisp, an NFA, a lazy DFA for fast line filtering, and an x86-64 JIT compiler. Prefilters scan ahead for rare bytes or required literals using AVX2 or AVX-512 when available, alongside a Teddy matcher for searching many fixed strings at once.
 
+For a map of the source, with the files that make up each part and flowcharts of how a search runs, see [docs/overview.md](docs/overview.md).
+
 ## Requirements and loading
 
 `cons-re` requires SBCL on x86-64 Linux with `sb-simd`, plus the `character-classes` library. The JIT and SIMD kernels are currently x86-64 Linux only, though patches for other platforms are welcome. AVX-512 acceleration is used when SBCL provides the mask operations (as in the `sbcl-512` fork); stock SBCL uses AVX2, or falls back to scalar code if SIMD is unavailable.
@@ -56,7 +58,7 @@ For bulk scanning, the library provides specialized engines beyond plain search.
 
 ### Runtime switches
 
-Setting `CONS_RE_NO_JIT=1` disables native machine-code generation, and `CONS_RE_NO_SIMD=1` disables the AVX2 and AVX-512 kernels—useful for isolating bugs or running on unusual CPUs. From Lisp, `*regex-jit-enabled*` and `*regex-simd-backend*` control the same behavior.
+Setting `CONS_RE_NO_JIT=1` disables native machine-code generation. For SIMD dispatch, all compiled tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) are selected at run time via CPUID; `CONS_RE_NO_SIMD=1` selects the portable 64-bit `:swar` tier, and `CONS_RE_SIMD=avx512|avx2|swar|scalar` forces a specific tier (useful for benchmarking or isolating bugs). From Lisp, `*regex-jit-enabled*` and `*regex-simd-backend*` / `*simd-tier*` control the same behavior.
 
 ## Tests
 
@@ -64,9 +66,11 @@ Setting `CONS_RE_NO_JIT=1` disables native machine-code generation, and `CONS_RE
 make test
 ```
 
-The test suite runs four randomized differential test scripts in `tests/`—covering the DFA, prefiltered search, string sets, and UTF-8 run scanners—comparing each against the plain matcher and reporting any wrong answers (which should be 0). Past bug fixes and tricky edge cases live in `test-regressions.lisp`.
+The test suite runs differential test scripts in `tests/`—covering the DFA, prefiltered search, string sets, UTF-8 run scanners, and cross-tier SWAR/SIMD parity (`test-swar.lisp`)—reporting any wrong answers (which should be 0). Past bug fixes and tricky edge cases live in `test-regressions.lisp`.
 
 `tools/gen-classes.lisp` regenerates `src/regex-tables.cl` from glibc's locale tables.
+
+## Limitiations
 
 ## License
 
