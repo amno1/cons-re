@@ -843,14 +843,84 @@ bucket lookup table, cached by WIDE identity."
                    (return-from kernel limit))))))
 
   (defun %swar-pack-teddy-word (tbl base-expr)
-    `(logior (the (unsigned-byte 64) (aref ,tbl (sb-sys:sap-ref-8 sap ,base-expr)))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 1)))) 8))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 2)))) 16))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 3)))) 24))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 4)))) 32))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 5)))) 40))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 6)))) 48))
-             (the (unsigned-byte 64) (ash (the (unsigned-byte 8) (aref ,tbl (sb-sys:sap-ref-8 sap (+ ,base-expr 7)))) 56))))
+    "The form that looks up the eight bytes of SAP from BASE-EXPR in TBL and
+packs the results into one word, the first byte lowest."
+    `(logior
+      (the (unsigned-byte 64) (aref ,tbl (sb-sys:sap-ref-8 sap ,base-expr)))
+      ,@(loop for k from 1 below 8
+              collect `(the (unsigned-byte 64)
+                            (ash (the (unsigned-byte 8)
+                                      (aref ,tbl (sb-sys:sap-ref-8
+                                                  sap (+ ,base-expr ,k))))
+                                 ,(* 8 k))))))
+
+  (defun %swar-teddy-candidates (fn-name base bit-type bit-form)
+    "The loop that checks each lane with a bit in MASK as a match position.
+The position is BASE plus the lane, and BIT-FORM of type BIT-TYPE picks the
+next bit."
+    `(loop while (plusp mask)
+           do (let* ((bit ,bit-form)
+                     (lane (ash bit -3))
+                     (cand (the fixnum (+ ,base lane))))
+                (declare (type ,bit-type bit)
+                         (type (integer 0 7) lane)
+                         (type fixnum cand))
+                (when (teddy-match-at-sap sap cand literals stop case-fold
+                                          by-first)
+                  (return-from ,fn-name cand))
+                (setf mask (logandc2
+                            mask
+                            (the (unsigned-byte 64)
+                                 (ash #xff (the (integer 0 56)
+                                                (ash lane 3)))))))))
+
+  (defun %swar-teddy-block (positions base candidates)
+    "Look up the word at BASE in the first POSITIONS tables, and run CANDIDATES
+on the lanes that all of them let through."
+    (if (= positions 1)
+        `(let ((mask ,(%swar-pack-teddy-word 'm0 base)))
+           (declare (type (unsigned-byte 64) mask))
+           ,candidates)
+        (let ((words (subseq '(w0 w1 w2) 0 positions)))
+          `(let* (,@(loop for w in words
+                          for table in '(m0 m1 m2)
+                          for at in (list base `(1+ ,base) `(+ ,base 2))
+                          collect `(,w ,(%swar-pack-teddy-word table at)))
+                  (mask (logand ,@words)))
+             (declare (type (unsigned-byte 64) ,@words mask))
+             ,candidates))))
+
+  (defun %swar-teddy-forward-arm (fn-name positions)
+    "The forward search that looks at POSITIONS bytes of each literal."
+    (let ((block (%swar-teddy-block
+                  positions 'i
+                  (%swar-teddy-candidates
+                   fn-name 'i '(mod 64) '(the (mod 64) (ftzcnt mask))))))
+      (if (= positions 1)
+          `(loop while (<= (+ i 8) limit)
+                 do ,block
+                    (incf i 8))
+          `(let ((vec-limit (min limit (- stop ,(1- positions)))))
+             (declare (type fixnum vec-limit))
+             (loop while (<= (+ i 8) vec-limit)
+                   do ,block
+                      (incf i 8))))))
+
+  (defun %swar-teddy-backward-arm (fn-name positions)
+    "The backward search that looks at POSITIONS bytes of each literal."
+    (let ((block (%swar-teddy-block
+                  positions 'pos
+                  (%swar-teddy-candidates
+                   fn-name 'pos '(integer 0 63)
+                   '(the (integer 0 63)
+                     (1- (the (integer 1 64) (integer-length mask))))))))
+      `(let ((pos (min (the fixnum (- (1+ rem-limit) 8))
+                       (the fixnum (- stop ,(+ 7 positions))))))
+         (declare (type fixnum pos))
+         (loop while (>= pos low)
+               do ,block
+                  (setf rem-limit (1- pos))
+                  (decf pos 8)))))
 
   (defun %teddy-forward-swar-body (fn-name)
     `(let* ((m0 (%teddy-u8-table wide0))
@@ -859,63 +929,9 @@ bucket lookup table, cached by WIDE identity."
        (declare (type (simple-array (unsigned-byte 8) (256)) m0)
                 (type (or null (simple-array (unsigned-byte 8) (256))) m1 m2))
        (cond
-         (m2
-          (let ((vec-limit (min limit (- stop 2))))
-            (declare (type fixnum vec-limit))
-            (loop while (<= (+ i 8) vec-limit)
-                  do (let* ((w0 ,(%swar-pack-teddy-word 'm0 'i))
-                            (w1 ,(%swar-pack-teddy-word 'm1 '(1+ i)))
-                            (w2 ,(%swar-pack-teddy-word 'm2 '(+ i 2)))
-                            (mask (logand w0 w1 w2)))
-                       (declare (type (unsigned-byte 64) w0 w1 w2 mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                       (lane (ash bit -3))
-                                       (cand (the fixnum (+ i lane))))
-                                  (declare (type (mod 64) bit)
-                                           (type (integer 0 7) lane)
-                                           (type fixnum cand))
-                                  (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                    (return-from ,fn-name cand))
-                                  (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                                (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                     (incf i 8))))
-         (m1
-          (let ((vec-limit (min limit (- stop 1))))
-            (declare (type fixnum vec-limit))
-            (loop while (<= (+ i 8) vec-limit)
-                  do (let* ((w0 ,(%swar-pack-teddy-word 'm0 'i))
-                            (w1 ,(%swar-pack-teddy-word 'm1 '(1+ i)))
-                            (mask (logand w0 w1)))
-                       (declare (type (unsigned-byte 64) w0 w1 mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                       (lane (ash bit -3))
-                                       (cand (the fixnum (+ i lane))))
-                                  (declare (type (mod 64) bit)
-                                           (type (integer 0 7) lane)
-                                           (type fixnum cand))
-                                  (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                    (return-from ,fn-name cand))
-                                  (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                                (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                     (incf i 8))))
-         (t
-          (loop while (<= (+ i 8) limit)
-                do (let ((mask ,(%swar-pack-teddy-word 'm0 'i)))
-                     (declare (type (unsigned-byte 64) mask))
-                     (loop while (plusp mask)
-                           do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                     (lane (ash bit -3))
-                                     (cand (the fixnum (+ i lane))))
-                                (declare (type (mod 64) bit)
-                                         (type (integer 0 7) lane)
-                                         (type fixnum cand))
-                                (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                  (return-from ,fn-name cand))
-                                (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                              (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                   (incf i 8))))))
+         (m2 ,(%swar-teddy-forward-arm fn-name 3))
+         (m1 ,(%swar-teddy-forward-arm fn-name 2))
+         (t ,(%swar-teddy-forward-arm fn-name 1)))))
 
   (defun %teddy-backward-swar-body (fn-name)
     `(let* ((m0 (%teddy-u8-table wide0))
@@ -924,128 +940,77 @@ bucket lookup table, cached by WIDE identity."
        (declare (type (simple-array (unsigned-byte 8) (256)) m0)
                 (type (or null (simple-array (unsigned-byte 8) (256))) m1 m2))
        (cond
-         (m2
-          (let ((pos (min (the fixnum (- (1+ rem-limit) 8))
-                          (the fixnum (- stop 10)))))
-            (declare (type fixnum pos))
-            (loop while (>= pos low)
-                  do (let* ((w0 ,(%swar-pack-teddy-word 'm0 'pos))
-                            (w1 ,(%swar-pack-teddy-word 'm1 '(1+ pos)))
-                            (w2 ,(%swar-pack-teddy-word 'm2 '(+ pos 2)))
-                            (mask (logand w0 w1 w2)))
-                       (declare (type (unsigned-byte 64) w0 w1 w2 mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (the (integer 0 63)
-                                                 (1- (the (integer 1 64) (integer-length mask)))))
-                                       (lane (ash bit -3))
-                                       (cand (the fixnum (+ pos lane))))
-                                  (declare (type (integer 0 63) bit)
-                                           (type (integer 0 7) lane)
-                                           (type fixnum cand))
-                                  (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                    (return-from ,fn-name cand))
-                                  (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                                (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                     (setf rem-limit (1- pos))
-                     (decf pos 8))))
-         (m1
-          (let ((pos (min (the fixnum (- (1+ rem-limit) 8))
-                          (the fixnum (- stop 9)))))
-            (declare (type fixnum pos))
-            (loop while (>= pos low)
-                  do (let* ((w0 ,(%swar-pack-teddy-word 'm0 'pos))
-                            (w1 ,(%swar-pack-teddy-word 'm1 '(1+ pos)))
-                            (mask (logand w0 w1)))
-                       (declare (type (unsigned-byte 64) w0 w1 mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (the (integer 0 63)
-                                                 (1- (the (integer 1 64) (integer-length mask)))))
-                                       (lane (ash bit -3))
-                                       (cand (the fixnum (+ pos lane))))
-                                  (declare (type (integer 0 63) bit)
-                                           (type (integer 0 7) lane)
-                                           (type fixnum cand))
-                                  (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                    (return-from ,fn-name cand))
-                                  (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                                (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                     (setf rem-limit (1- pos))
-                     (decf pos 8))))
-         (t
-          (let ((pos (min (the fixnum (- (1+ rem-limit) 8))
-                          (the fixnum (- stop 8)))))
-            (declare (type fixnum pos))
-            (loop while (>= pos low)
-                  do (let ((mask ,(%swar-pack-teddy-word 'm0 'pos)))
-                       (declare (type (unsigned-byte 64) mask))
-                       (loop while (plusp mask)
-                             do (let* ((bit (the (integer 0 63)
-                                                 (1- (the (integer 1 64) (integer-length mask)))))
-                                       (lane (ash bit -3))
-                                       (cand (the fixnum (+ pos lane))))
-                                  (declare (type (integer 0 63) bit)
-                                           (type (integer 0 7) lane)
-                                           (type fixnum cand))
-                                  (when (teddy-match-at-sap sap cand literals stop case-fold by-first)
-                                    (return-from ,fn-name cand))
-                                  (setf mask (logandc2 mask (the (unsigned-byte 64)
-                                                                (ash #xff (the (integer 0 56) (ash lane 3)))))))))
-                     (setf rem-limit (1- pos))
-                     (decf pos 8))))))))
+         (m2 ,(%swar-teddy-backward-arm fn-name 3))
+         (m1 ,(%swar-teddy-backward-arm fn-name 2))
+         (t ,(%swar-teddy-backward-arm fn-name 1))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %ascii-lut-mask-form (or-nonascii)
+    "The vector expression for the lanes at I that are in the set."
+    (if or-nonascii
+        '(let ((v (k-load-8 sap i)))
+          (logior (k-lut-mask* v low high nibble zero)
+           (k-nonascii-mask-8 v)))
+        '(k-lut-mask* (k-load-8 sap i) low high nibble zero)))
+
+  (defun %ascii-lut-test-form (or-nonascii)
+    "The scalar test of whether the byte at INDEX is in the set."
+    (let ((in-set '(logtest (aref wide (logand c 15))
+                    (aref wide (+ 64 (logand (ash c -4) 15))))))
+      `(let ((c (sb-sys:sap-ref-8 sap index)))
+         ,(if or-nonascii
+              `(or (>= c 128) ,in-set)
+              in-set))))
+
+  (defun %ascii-lut-options (or-nonascii)
+    "The kernel options shared by all tiers of an ASCII set search."
+    `(:exact t
+      :declarations ((type (simple-array (unsigned-byte 8) (128)) wide))
+      :pinned (wide)
+      :prepare ((tables (sb-sys:vector-sap wide))
+                (low (k-load-8 tables 0))
+                (high (k-load-8 tables 64))
+                (nibble (k-broadcast-8 15))
+                (zero (k-broadcast-8 0)))
+      :mask ,(%ascii-lut-mask-form or-nonascii)
+      :test ,(%ascii-lut-test-form or-nonascii)))
+
+  (defun %ascii-lut-definitions (tier fwd-name bwd-name or-nonascii)
+    "The forward and backward kernel definitions for TIER."
+    (let ((spec (list* :tier tier
+                       :width (tier-width tier)
+                       :shift (tier-lane-shift tier)
+                       (%ascii-lut-options or-nonascii))))
+      (list (%kernel-definition
+             (%tier-fn-name fwd-name tier)
+             '(wide) spec
+             (if (eq tier :swar)
+                 (%ascii-lut-swar-forward-body or-nonascii)
+                 (%kernel-forward-body spec)))
+            (%kernel-definition
+             (%tier-fn-name bwd-name tier)
+             '(wide) spec
+             (if (eq tier :swar)
+                 (%ascii-lut-swar-backward-body or-nonascii)
+                 (%kernel-backward-body spec))))))
+
+  (defun %ascii-lut-dispatch (name)
+    "The dispatcher that picks the tier of the kernel NAME at run time."
+    `(define-tiered-dispatch ,name (sap start end wide)
+       :declarations ((declare (type sb-sys:system-area-pointer sap)
+                               (type fixnum start end)
+                               (type (simple-array (unsigned-byte 8) (128))
+                                     wide))))))
 
 (defmacro %define-ascii-lut-kernel (name &key or-nonascii)
-  (let* ((tiers (compiled-tiers))
-         (fwd-name (intern (concatenate 'string (string name) "-FORWARD")))
-         (bwd-name (intern (concatenate 'string (string name) "-BACKWARD")))
-         (mask-form (if or-nonascii
-                        '(let ((v (k-load-8 sap i)))
-                           (logior (k-lut-mask* v low high nibble zero)
-                                   (k-nonascii-mask-8 v)))
-                        '(k-lut-mask* (k-load-8 sap i) low high nibble zero)))
-         (test-form (if or-nonascii
-                        '(let ((c (sb-sys:sap-ref-8 sap index)))
-                           (or (>= c 128)
-                               (logtest (aref wide (logand c 15))
-                                        (aref wide (+ 64 (logand (ash c -4) 15))))))
-                        '(let ((c (sb-sys:sap-ref-8 sap index)))
-                           (logtest (aref wide (logand c 15))
-                                    (aref wide (+ 64 (logand (ash c -4) 15)))))))
-         (base-options `(:exact t
-                         :declarations ((type (simple-array (unsigned-byte 8) (128)) wide))
-                         :pinned (wide)
-                         :prepare ((tables (sb-sys:vector-sap wide))
-                                   (low (k-load-8 tables 0))
-                                   (high (k-load-8 tables 64))
-                                   (nibble (k-broadcast-8 15))
-                                   (zero (k-broadcast-8 0)))
-                         :mask ,mask-form
-                         :test ,test-form)))
+  (let ((fwd-name (intern (concatenate 'string (string name) "-FORWARD")))
+        (bwd-name (intern (concatenate 'string (string name) "-BACKWARD"))))
     `(progn
-       ,@(loop for tier in tiers
-               for spec = (list* :tier tier
-                                 :width (tier-width tier)
-                                 :shift (tier-lane-shift tier)
-                                 base-options)
-               collect (%kernel-definition
-                        (%tier-fn-name fwd-name tier)
-                        '(wide) spec
-                        (if (eq tier :swar)
-                            (%ascii-lut-swar-forward-body or-nonascii)
-                            (%kernel-forward-body spec)))
-               collect (%kernel-definition
-                        (%tier-fn-name bwd-name tier)
-                        '(wide) spec
-                        (if (eq tier :swar)
-                            (%ascii-lut-swar-backward-body or-nonascii)
-                            (%kernel-backward-body spec))))
-       (define-tiered-dispatch ,fwd-name (sap start end wide)
-         :declarations ((declare (type sb-sys:system-area-pointer sap)
-                                 (type fixnum start end)
-                                 (type (simple-array (unsigned-byte 8) (128)) wide))))
-       (define-tiered-dispatch ,bwd-name (sap start end wide)
-         :declarations ((declare (type sb-sys:system-area-pointer sap)
-                                 (type fixnum start end)
-                                 (type (simple-array (unsigned-byte 8) (128)) wide)))))))
+       ,@(loop for tier in (compiled-tiers)
+               append (%ascii-lut-definitions tier fwd-name bwd-name
+                                              or-nonascii))
+       ,(%ascii-lut-dispatch fwd-name)
+       ,(%ascii-lut-dispatch bwd-name))))
 
 (%define-ascii-lut-kernel simd-find-ascii-lut-sap)
 (%define-ascii-lut-kernel simd-find-ascii-lut-or-nonascii-sap :or-nonascii t)
