@@ -1,8 +1,8 @@
 # cons-re
 
-A regular expression engine for Common Lisp (SBCL) implementing POSIX Basic and Extended Regular Expressions (BRE and ERE) with GNU extensions. It was written to power `cons-grep` and `cons-sed`, and depends only on `sb-simd` and `character-classes`.
+A regular expression engine for Common Lisp (SBCL) implementing POSIX Basic and Extended Regular Expressions (BRE and ERE) with GNU extensions. It was written to power `cons-grep` and `cons-sed`, and depends only on `sb-simd` (built-in) and `[character-classes](https://github.com/amno1/character-classes)`.
 
-This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand until it met the author's standards. It started its life as part of `conslib`, and was later factored out as a standalone library so it can be used independently.
+This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand, and the cycle repeated several times, until it met the author's standards. It started its life as part of `conslib` to drive `consutils` - a Common Lisp clones of GNU coreutils, but it was later factored out as a standalone library so it can be used independently.
 
 ## Overview
 
