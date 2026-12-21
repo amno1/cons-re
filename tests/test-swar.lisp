@@ -271,6 +271,148 @@
                    (with-tier tier (string-set-search set tsap 0 (length text)))
                    ws)))))))
 
+(defun check-utf8-valid (tiers)
+  (labels ((encode-utf8-raw (cp)
+             (cond ((<= cp #x7f) (list cp))
+                   ((<= cp #x7ff)
+                    (list (logior #xc0 (ash cp -6))
+                          (logior #x80 (logand cp #x3f))))
+                   ((<= cp #xffff)
+                    (list (logior #xe0 (ash cp -12))
+                          (logior #x80 (logand (ash cp -6) #x3f))
+                          (logior #x80 (logand cp #x3f))))
+                   (t
+                    (list (logior #xf0 (ash cp -18))
+                          (logior #x80 (logand (ash cp -12) #x3f))
+                          (logior #x80 (logand (ash cp -6) #x3f))
+                          (logior #x80 (logand cp #x3f))))))
+           (check-bytes (label bytes &optional (start 0))
+             (let* ((vec (coerce bytes 'ub8-vector))
+                    (len (length vec)))
+               (sb-sys:with-pinned-objects (vec)
+                 (let* ((sap (sb-sys:vector-sap vec))
+                        (want (with-tier :scalar (utf8-valid-end sap start len)))
+                        (want-p (with-tier :scalar (utf8-valid-sap-p sap start len))))
+                   (dolist (tier tiers)
+                     (check (list 'utf8-valid label tier start len)
+                            (with-tier tier (utf8-valid-end sap start len)) want)
+                     (check (list 'utf8-valid-p label tier start len)
+                            (with-tier tier (utf8-valid-sap-p sap start len)) want-p)))))))
+    (let* ((valid-cps '(#x00 #x7f #x80 #x7ff #x800 #xd7ff #xe000 #xffff #x10000 #x10ffff))
+           (valid-seqs (mapcar #'encode-utf8-raw valid-cps))
+           (invalid-seqs
+             (list
+              ;; C0/C1 overlong 2-byte
+              '(#xc0 #x80) '(#xc0 #xaf) '(#xc1 #xbf)
+              ;; E0 80..9F overlong 3-byte
+              '(#xe0 #x80 #x80) '(#xe0 #x9f #xbf)
+              ;; ED A0..BF surrogates
+              '(#xed #xa0 #x80) '(#xed #xaf #xbf) '(#xed #xbf #xbf)
+              ;; F0 80..8F overlong 4-byte
+              '(#xf0 #x80 #x80 #x80) '(#xf0 #x8f #xbf #xbf)
+              ;; F4 90..BF too large
+              '(#xf4 #x90 #x80 #x80) '(#xf4 #xbf #xbf #xbf)
+              ;; F5..FF invalid lead bytes
+              '(#xf5 #x80 #x80 #x80) '(#xf8 #x80 #x80 #x80) '(#xfe) '(#xff)
+              ;; Lone continuations
+              '(#x80) '(#x8f) '(#xbf)
+              ;; Extra continuation after valid 2/3/4-byte chars
+              '(#xc2 #xa9 #x80) '(#xe2 #x82 #xac #x80) '(#xf0 #x9f #x98 #x80 #x80)
+              ;; Truncated 2/3/4-byte sequences at EOF
+              '(#xc2) '(#xe2) '(#xe2 #x82) '(#xf0) '(#xf0 #x9f) '(#xf0 #x9f #x98)
+              ;; Truncated 2/3/4-byte sequences before ASCII
+              '(#xc2 #x41) '(#xe2 #x41) '(#xe2 #x82 #x41)
+              '(#xf0 #x41) '(#xf0 #x9f #x41) '(#xf0 #x9f #x98 #x41)
+              ;; Invalid continuation byte in 2/3/4-byte sequences
+              '(#xc2 #xc2 #xa9) '(#xe2 #xc2 #xa9) '(#xe2 #x82 #xc2 #xa9)
+              '(#xf0 #x9f #xc2 #xa9) '(#xf0 #x9f #x98 #xc2 #xa9)))
+           (offsets '(0 1 2 3 4 30 31 32 33 34 35 61 62 63 64 65 66 67
+                      125 126 127 128 129 130 131))
+           (tail (make-list 70 :initial-element (char-code #\a))))
+      ;; All valid boundary code points alone and straddling block offsets
+      (dolist (seq valid-seqs)
+        (check-bytes (list 'valid-alone seq) seq)
+        (dolist (off offsets)
+          (check-bytes (list 'valid-at off seq)
+                       (append (make-list off :initial-element (char-code #\x))
+                               seq tail))))
+      ;; Long mixed valid stream (covers Phase 1 ASCII skip + Phase 2 multi-block + rewind)
+      (let ((stream '()))
+        (dotimes (k 80)
+          (setf stream (append stream (nth (mod k (length valid-seqs)) valid-seqs)
+                               (if (zerop (mod k 3)) '(#x41 #x42) '()))))
+        (check-bytes 'valid-mixed stream)
+        (dolist (start '(0 1 2 3))
+          (check-bytes (list 'valid-mixed-start start)
+                       (append (make-list start :initial-element (char-code #\z)) stream)
+                       start)))
+      ;; Every invalid sequence alone, at EOF, before ASCII, and straddling offsets
+      (dolist (bad invalid-seqs)
+        (check-bytes (list 'bad-alone bad) bad)
+        (dolist (off offsets)
+          (let ((prefix (make-list off :initial-element (char-code #\a))))
+            (check-bytes (list 'bad-eof off bad) (append prefix bad))
+            (check-bytes (list 'bad-ascii off bad) (append prefix bad tail)))))
+      ;; Open lead byte at byte 63 followed by pure-ASCII block 64..127
+      (dolist (lead '(#xc2 #xe2 #xf0 #xf4 #xc0 #xf5))
+        (let ((bytes (make-list 160 :initial-element (char-code #\a))))
+          (setf (nth 63 bytes) lead)
+          (check-bytes (list 'open-lead-63 lead) bytes)
+          (setf (nth 31 bytes) lead)
+          (check-bytes (list 'open-lead-31 lead) bytes)))
+      ;; Open valid 2/3-byte lead straddling byte 63 into ASCII at 64..127
+      (let ((b2 (make-list 160 :initial-element (char-code #\a))))
+        (setf (nth 63 b2) #xc2 (nth 64 b2) #xa9)
+        (check-bytes 'straddle-2b-63-valid b2))
+      (let ((b3 (make-list 160 :initial-element (char-code #\a))))
+        (setf (nth 62 b3) #xe2 (nth 63 b3) #x82 (nth 64 b3) #xac)
+        (check-bytes 'straddle-3b-62-valid b3))
+      (let ((b3-bad (make-list 160 :initial-element (char-code #\a))))
+        (setf (nth 62 b3-bad) #xe2 (nth 63 b3-bad) #x82)
+        (check-bytes 'straddle-3b-62-trunc b3-bad))
+      (let ((b4 (make-list 160 :initial-element (char-code #\a))))
+        (setf (nth 61 b4) #xf0 (nth 62 b4) #x9f (nth 63 b4) #x98 (nth 64 b4) #x80)
+        (check-bytes 'straddle-4b-61-valid b4))
+      (let ((b4-bad (make-list 160 :initial-element (char-code #\a))))
+        (setf (nth 61 b4-bad) #xf0 (nth 62 b4-bad) #x9f (nth 63 b4-bad) #x98)
+        (check-bytes 'straddle-4b-61-trunc b4-bad))
+      ;; Dense high-byte prefix starting at start=0 on a page-aligned mmap'd buffer
+      (let* ((psize 4096)
+             (ptr (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "mmap"
+                                          (function sb-sys:system-area-pointer
+                                                    sb-sys:system-area-pointer
+                                                    sb-alien:unsigned-long
+                                                    sb-alien:int sb-alien:int
+                                                    sb-alien:int sb-alien:long))
+                   (sb-sys:int-sap 0) psize 3 #x22 -1 0)))
+        (unwind-protect
+             (progn
+               ;; Fill with valid 2-byte UTF-8 (é = #xC3 #xA9) from offset 0
+               (loop for p from 0 below psize by 2
+                     do (setf (sb-sys:sap-ref-8 ptr p) #xc3
+                              (sb-sys:sap-ref-8 ptr (1+ p)) #xa9))
+               (dolist (len '(0 1 2 3 4 31 32 33 63 64 65 128 4096))
+                 (let ((want (with-tier :scalar (utf8-valid-end ptr 0 len))))
+                   (dolist (tier tiers)
+                     (check (list 'mmap-valid tier len)
+                            (with-tier tier (utf8-valid-end ptr 0 len)) want))))
+               ;; Inject an invalid byte at start=0 and start=2 and start=64
+               (dolist (bad-pos '(0 2 32 64 128 4094))
+                 (let ((saved (sb-sys:sap-ref-8 ptr bad-pos)))
+                   (setf (sb-sys:sap-ref-8 ptr bad-pos) #xff)
+                   (let ((want (with-tier :scalar (utf8-valid-end ptr 0 psize))))
+                     (dolist (tier tiers)
+                       (check (list 'mmap-bad tier bad-pos)
+                              (with-tier tier (utf8-valid-end ptr 0 psize)) want)))
+                   (setf (sb-sys:sap-ref-8 ptr bad-pos) saved))))
+          (sb-alien:alien-funcall
+           (sb-alien:extern-alien "munmap"
+                                  (function sb-alien:int
+                                            sb-sys:system-area-pointer
+                                            sb-alien:unsigned-long))
+           ptr psize))))))
+
 (defun check-tier-detection ()
   (check 'default-tier-is-member (not (null (member (detect-simd-tier) (compiled-tiers)))) t)
   (let ((saved *simd-tier*))
@@ -288,5 +430,6 @@
   (check-replace-and-translit tiers)
   (check-charset-and-utf8-runs tiers)
   (check-teddy-and-set tiers)
+  (check-utf8-valid tiers)
   (format t "~d checks, ~d wrong~%" *checks* *wrong*)
   (sb-ext:exit :code (if (zerop *wrong*) 0 1)))

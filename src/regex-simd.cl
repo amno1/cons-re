@@ -3078,4 +3078,305 @@ are.  Nil if REGEXP is not a run of bytes of a set, or a byte at the end."
                    (simd-count-eol-byte-lines-sap sap start end byte fold
                                                   delim)))))))))
 
+;;; Tiered bulk UTF-8 validation (Keiser-Lemire nibble LUTs + ASCII fast-skip)
+
+;; Error bit layout for (prev1, curr) pair check:
+;;   0x01  TOO_SHORT         prev1 in C0..FF, curr not in 80..BF
+;;   0x02  TOO_LONG          prev1 in 00..7F, curr in 80..BF
+;;   0x04  OVERLONG_3        prev1 = E0,      curr in 80..9F
+;;   0x08  SURROGATE         prev1 = ED,      curr in A0..BF
+;;   0x10  OVERLONG_2        prev1 in C0..C1, curr in 80..BF
+;;   0x20  OVERLONG_4_OR_F5  prev1 in F0,F5..FF, curr in 80..8F
+;;   0x40  TOO_LARGE         prev1 in F4..FF, curr in 90..BF
+;;   0x80  TWO_CONTS         prev1 in 80..BF, curr in 80..BF (XOR'd with is_34)
+;;
+;; Notice bit 7 (TWO_CONTS) is mutually exclusive with bits 0..6, so a lane is
+;; valid iff (sc == 0 when is_34 == 0) and (sc == #x80 when is_34 == 1).
+;; Stored as 3 x 64-byte repeated 16-byte tables:
+;;   offset   0: byte1_hi[prev1 >> 4]
+;;   offset  64: byte1_lo[prev1 & 15]
+;;   offset 128: byte2_hi[curr  >> 4]
+(declaim (type (simple-array (unsigned-byte 8) (192)) +utf8-kl-luts+))
+(defparameter +utf8-kl-luts+
+  (let ((wide (make-array 192 :element-type '(unsigned-byte 8) :initial-element 0))
+        (b1-hi #(#x02 #x02 #x02 #x02 #x02 #x02 #x02 #x02
+                 #x80 #x80 #x80 #x80 #x11 #x01 #x0d #x61))
+        (b1-lo #(#xb7 #x93 #x83 #x83 #xc3 #xe3 #xe3 #xe3
+                 #xe3 #xe3 #xe3 #xe3 #xe3 #xeb #xe3 #xe3))
+        (b2-hi #(#x01 #x01 #x01 #x01 #x01 #x01 #x01 #x01
+                 #xb6 #xd6 #xda #xda #x01 #x01 #x01 #x01)))
+    (dotimes (i 64 wide)
+      (let ((k (logand i 15)))
+        (setf (aref wide i)         (aref b1-hi k)
+              (aref wide (+ 64 i))  (aref b1-lo k)
+              (aref wide (+ 128 i)) (aref b2-hi k))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %utf8-kl-preamble (fn-name)
+    "Decode characters from I until I >= START + 3 so sap[i-1..i-3] stay in
+bounds and I sits on a valid UTF-8 character boundary."
+    `(loop with min-i of-type fixnum = (+ start 3)
+           while (< i min-i)
+           do (let ((b (sb-sys:sap-ref-8 sap i)))
+                (declare (type (unsigned-byte 8) b))
+                (if (< b 128)
+                    (incf i)
+                    (multiple-value-bind (code next) (utf8-decode-sap sap i end)
+                      (declare (ignore code) (type fixnum next))
+                      (when (= next (1+ i))
+                        (return-from ,fn-name i))
+                      (setf i next))))))
+
+  (defun %utf8-kl-rewind ()
+    "Rewind I back past any straddling UTF-8 sequence (at most 3 continuation
+bytes plus 1 lead byte) when the preceding SIMD block contained high bytes."
+    '(when (plusp prev-high)
+       (let ((conts 0))
+         (declare (type fixnum conts))
+         (loop while (and (> i start)
+                          (< conts 3)
+                          (utf8-cont-p (sb-sys:sap-ref-8 sap (1- i))))
+               do (decf i)
+                  (incf conts))
+         (when (and (> i start)
+                    (>= (sb-sys:sap-ref-8 sap (1- i)) #xc0))
+           (decf i)))))
+
+  (defun %utf8-valid-avx512 (fn-name)
+    #+cons-re-avx512bw
+    `(when (<= (+ i 64) end)
+       (let ((v-80 (avx512bw:u8.64-broadcast #x80)))
+         ;; Phase 1: pure-ASCII fast-skip (no LUT loads until a high byte appears).
+         (loop while (<= (+ i 64) end)
+               do (let ((curr (avx512bw:u8.64-sap-ref sap i)))
+                    (when (plusp (avx512bw:m8.64-value
+                                  (avx512bw:u8.64-mask>= curr v-80)))
+                      (return))
+                    (incf i 64)))
+         ;; Phase 2: Keiser-Lemire validation over overlapping SAP loads.
+         (when (<= (+ i 64) end)
+           (let ((luts +utf8-kl-luts+)
+                 (prev-high 0))
+             (declare (type (unsigned-byte 64) prev-high))
+             (sb-sys:with-pinned-objects (luts)
+               (let* ((tsap (sb-sys:vector-sap luts))
+                      (t-b1-hi (avx512bw:u8.64-sap-ref tsap 0))
+                      (t-b1-lo (avx512bw:u8.64-sap-ref tsap 64))
+                      (t-b2-hi (avx512bw:u8.64-sap-ref tsap 128))
+                      (nibble  (avx512bw:u8.64-broadcast #x0f))
+                      (zero-v  (avx512bw:u8.64-broadcast 0))
+                      (v-e0    (avx512bw:u8.64-broadcast #xe0))
+                      (v-f0    (avx512bw:u8.64-broadcast #xf0)))
+                 (loop while (<= (+ i 64) end)
+                       do (let* ((curr (avx512bw:u8.64-sap-ref sap i))
+                                 (nonascii (avx512bw:m8.64-value
+                                            (avx512bw:u8.64-mask>= curr v-80))))
+                            (declare (type (unsigned-byte 64) nonascii))
+                            (cond
+                              ((zerop (logior nonascii prev-high))
+                               (incf i 64))
+                              ((< i (the fixnum (+ start 3)))
+                               ,(%utf8-kl-preamble fn-name))
+                              (t
+                               (let* ((prev1 (avx512bw:u8.64-sap-ref sap (1- i)))
+                                      (prev2 (avx512bw:u8.64-sap-ref sap (- i 2)))
+                                      (prev3 (avx512bw:u8.64-sap-ref sap (- i 3)))
+                                      (p1-hi (avx512bw:u8.64-and
+                                              (avx512bw:u8.64!
+                                               (avx512bw:u16.32-shiftr
+                                                (avx512bw:u16.32! prev1) 4))
+                                              nibble))
+                                      (p1-lo (avx512bw:u8.64-and prev1 nibble))
+                                      (c-hi  (avx512bw:u8.64-and
+                                              (avx512bw:u8.64!
+                                               (avx512bw:u16.32-shiftr
+                                                (avx512bw:u16.32! curr) 4))
+                                              nibble))
+                                      (sc (avx512bw:u8.64-and
+                                           (avx512bw:u8.64-and
+                                            (avx512bw:u8.64-shuffle t-b1-hi p1-hi)
+                                            (avx512bw:u8.64-shuffle t-b1-lo p1-lo))
+                                           (avx512bw:u8.64-shuffle t-b2-hi c-hi)))
+                                      (m-nz (avx512bw:m8.64-value
+                                             (avx512bw:u8.64-mask/= sc zero-v)))
+                                      (m-tc (avx512bw:m8.64-value
+                                             (avx512bw:u8.64-mask>= sc v-80)))
+                                      (m34  (logior
+                                             (avx512bw:m8.64-value
+                                              (avx512bw:u8.64-mask>= prev2 v-e0))
+                                             (avx512bw:m8.64-value
+                                              (avx512bw:u8.64-mask>= prev3 v-f0))))
+                                      (err  (logior (logxor m-nz m-tc)
+                                                    (logxor m-tc m34))))
+                                 (declare (type (unsigned-byte 64) m-nz m-tc m34 err))
+                                 (when (plusp err)
+                                   (return))
+                                 (setf prev-high nonascii)
+                                 (incf i 64))))))))
+             ,(%utf8-kl-rewind)))))
+    #-cons-re-avx512bw nil)
+
+  (defun %utf8-valid-avx2 (fn-name)
+    #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+    `(when (<= (+ i 32) end)
+       ;; Phase 1: pure-ASCII fast-skip.
+       (loop while (<= (+ i 32) end)
+             do (let ((curr (avx2:u8.32-sap-ref sap i)))
+                  (when (plusp (avx2:u8.32-movemask curr))
+                    (return))
+                  (incf i 32)))
+       ;; Phase 2: Keiser-Lemire validation over overlapping SAP loads.
+       (when (<= (+ i 32) end)
+         (let ((luts +utf8-kl-luts+)
+               (prev-high 0))
+           (declare (type (unsigned-byte 32) prev-high))
+           (sb-sys:with-pinned-objects (luts)
+             (let* ((tsap (sb-sys:vector-sap luts))
+                    (t-b1-hi (avx2:u8.32-sap-ref tsap 0))
+                    (t-b1-lo (avx2:u8.32-sap-ref tsap 64))
+                    (t-b2-hi (avx2:u8.32-sap-ref tsap 128))
+                    (nibble  (avx2:u8.32-broadcast #x0f))
+                    (zero-v  (avx2:u8.32-broadcast 0))
+                    (v-df    (avx2:u8.32-broadcast #xdf))
+                    (v-ef    (avx2:u8.32-broadcast #xef)))
+               (loop while (<= (+ i 32) end)
+                     do (let* ((curr (avx2:u8.32-sap-ref sap i))
+                               (nonascii (avx2:u8.32-movemask curr)))
+                          (declare (type (unsigned-byte 32) nonascii))
+                          (cond
+                            ((zerop (logior nonascii prev-high))
+                             (incf i 32))
+                            ((< i (the fixnum (+ start 3)))
+                             ,(%utf8-kl-preamble fn-name))
+                            (t
+                             (let* ((prev1 (avx2:u8.32-sap-ref sap (1- i)))
+                                    (prev2 (avx2:u8.32-sap-ref sap (- i 2)))
+                                    (prev3 (avx2:u8.32-sap-ref sap (- i 3)))
+                                    (p1-hi (avx2:u8.32-and
+                                            (avx2:u8.32!
+                                             (avx2:u32.8-shiftr
+                                              (avx2:u32.8! prev1) 4))
+                                            nibble))
+                                    (p1-lo (avx2:u8.32-and prev1 nibble))
+                                    (c-hi  (avx2:u8.32-and
+                                            (avx2:u8.32!
+                                             (avx2:u32.8-shiftr
+                                              (avx2:u32.8! curr) 4))
+                                            nibble))
+                                    (sc (avx2:u8.32-and
+                                         (avx2:u8.32-and
+                                          (avx2:u8.32-shuffle t-b1-hi p1-hi)
+                                          (avx2:u8.32-shuffle t-b1-lo p1-lo))
+                                         (avx2:u8.32-shuffle t-b2-hi c-hi)))
+                                    (m-nz (logandc1
+                                           (avx2:u8.32-movemask
+                                            (avx2:u8.32= sc zero-v))
+                                           #xffffffff))
+                                    (m-tc (avx2:u8.32-movemask sc))
+                                    (is34 (avx2:u8.32-or
+                                           (avx2:u8.32-sat- prev2 v-df)
+                                           (avx2:u8.32-sat- prev3 v-ef)))
+                                    (m34  (logandc1
+                                           (avx2:u8.32-movemask
+                                            (avx2:u8.32= is34 zero-v))
+                                           #xffffffff))
+                                    (err  (logior (logxor m-nz m-tc)
+                                                  (logxor m-tc m34))))
+                               (declare (type (unsigned-byte 32) m-nz m-tc m34 err))
+                               (when (plusp err)
+                                 (return))
+                               (setf prev-high nonascii)
+                               (incf i 32))))))))
+           ,(%utf8-kl-rewind))))
+    #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or)) nil)
+
+  (defun %utf8-valid-swar-tail (fn-name unroll-p)
+    "SWAR ASCII fast-skip (32-byte unrolled when UNROLL-P, then 8-byte) paired
+with an inner decode loop that only re-enters the 32-byte skip once an 8-byte
+ASCII run appears."
+    `(loop while (< i end)
+           do ,@(when unroll-p
+                  '((loop while (and (<= (+ i 32) end)
+                                     (not (logtest
+                                           (logior (sb-sys:sap-ref-64 sap i)
+                                                   (sb-sys:sap-ref-64 sap (+ i 8))
+                                                   (sb-sys:sap-ref-64 sap (+ i 16))
+                                                   (sb-sys:sap-ref-64 sap (+ i 24)))
+                                           #x8080808080808080)))
+                          do (incf i 32))))
+              (loop while (and (<= (+ i 8) end)
+                               (not (logtest (sb-sys:sap-ref-64 sap i)
+                                             #x8080808080808080)))
+                    do (incf i 8))
+              (loop while (< i end)
+                    for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap i)
+                    do (if (< b 128)
+                           (progn
+                             (incf i)
+                             (when (and (<= (+ i 8) end)
+                                        (not (logtest (sb-sys:sap-ref-64 sap i)
+                                                      #x8080808080808080)))
+                               (incf i 8)
+                               (return)))
+                           (multiple-value-bind (code next) (utf8-decode-sap sap i end)
+                             (declare (ignore code) (type fixnum next))
+                             (when (= next (1+ i))
+                               (return-from ,fn-name i))
+                             (setf i next))))))
+
+  (defun %utf8-valid-scalar-tail (fn-name)
+    `(loop while (< i end)
+           do (if (< (sb-sys:sap-ref-8 sap i) 128)
+                  (incf i)
+                  (multiple-value-bind (code next) (utf8-decode-sap sap i end)
+                    (declare (ignore code) (type fixnum next))
+                    (when (= next (1+ i))
+                      (return-from ,fn-name i))
+                    (setf i next))))))
+
+(defmacro %define-utf8-valid-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'utf8-valid-end tier)
+             collect
+             `(progn
+                (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum)
+                                          (values fixnum &optional))
+                                ,fn-name))
+                (defun ,fn-name (sap start end)
+                  (declare (type sb-sys:system-area-pointer sap)
+                           (type fixnum start end)
+                           (optimize (speed 3) (safety 0) (debug 0)))
+                  (let ((i start))
+                    (declare (type fixnum i))
+                    ,(ecase tier
+                       (:avx512 (%utf8-valid-avx512 fn-name))
+                       (:avx2   (%utf8-valid-avx2 fn-name))
+                       (:swar   nil)
+                       (:scalar nil))
+                    ,(ecase tier
+                       (:scalar (%utf8-valid-scalar-tail fn-name))
+                       (:swar   (%utf8-valid-swar-tail fn-name t))
+                       ((:avx512 :avx2)
+                        (if (compiled-swar-p)
+                            (%utf8-valid-swar-tail fn-name nil)
+                            (%utf8-valid-scalar-tail fn-name))))
+                    end))))))
+
+(%define-utf8-valid-tiers)
+
+(define-tiered-dispatch utf8-valid-end (sap start end)
+  :doc "Where the first byte of SAP[START..END) that is not part of a well-formed
+UTF-8 character is, or END if there is none.  START is where a character begins."
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end))))
+
+(declaim (inline utf8-valid-sap-p))
+(defun utf8-valid-sap-p (sap start end)
+  "True if SAP[START..END) holds well-formed UTF-8, as a line that is not an
+encoding error."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum start end))
+  (= (the fixnum (utf8-valid-end sap start end)) end))
+
 ;;; regex-simd.cl ends here
