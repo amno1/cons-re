@@ -224,21 +224,34 @@
     (let ((bit (ash 1 p)))
       (values bit bit nil))))
 
+(declaim (inline %gl-concat))
+(defun %gl-concat (b first last nullable pf pl pn)
+  "Put the fragment PF, PL, PN after the fragment FIRST, LAST, NULLABLE.  A
+fragment is its first positions, its last positions and whether it can match the
+empty string.  Returns the three values of the joined fragment."
+  (declare (type gl-builder b)
+           (type (unsigned-byte 64) first last pf pl)
+           (type boolean nullable pn))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (%gl-add-follow b last pf)
+  (values (if nullable (logior first pf) first)
+          (if pn (logior last pl) pl)
+          (and nullable pn)))
+
 (defun %gl-compile-seq (b parts)
   (declare (type gl-builder b)
            (type list parts))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((acc-f 0)
         (acc-l 0)
         (acc-n t))
     (declare (type (unsigned-byte 64) acc-f acc-l))
     (dolist (part parts (values acc-f acc-l acc-n))
       (multiple-value-bind (pf pl pn) (%gl-compile-node b part)
-        (declare (type (unsigned-byte 64) pf pl))
-        (%gl-add-follow b acc-l pf)
-        (when acc-n
-          (setf acc-f (logior acc-f pf)))
-        (setf acc-l (if pn (logior acc-l pl) pl)
-              acc-n (and acc-n pn))))))
+        (multiple-value-setq (acc-f acc-l acc-n)
+          (%gl-concat b acc-f acc-l acc-n pf pl pn))))))
 
 (defun %gl-compile-alt (b branches)
   (declare (type gl-builder b)
@@ -256,77 +269,93 @@
               acc-l (logior acc-l bl)
               acc-n (or acc-n bn))))))
 
-(defun %gl-compile-repeat (b body low high)
+(defun %gl-compile-star (b body)
+  "Compile BODY repeated zero or more times."
+  (declare (type gl-builder b))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (multiple-value-bind (first last) (%gl-compile-node b body)
+    (declare (type (unsigned-byte 64) first last))
+    (%gl-add-follow b last first)
+    (values first last t)))
+
+(defun %gl-compile-copies (b body count)
+  "Compile COUNT copies of BODY one after the other."
   (declare (type gl-builder b)
-           (type fixnum low high))
-  (when (= high 0)
-    (return-from %gl-compile-repeat (values 0 0 t)))
-  ;; Unbounded repetition: low == 0 -> body*; low >= 1 -> body{low-1} body+
-  (when (< high 0)
-    (when (= low 0)
-      (multiple-value-bind (f l n) (%gl-compile-node b body)
-        (declare (ignore n)
-                 (type (unsigned-byte 64) f l))
-        (%gl-add-follow b l f)
-        (return-from %gl-compile-repeat (values f l t))))
-    (let ((acc-f 0)
-          (acc-l 0)
-          (acc-n t)
-          (last-f 0)
-          (last-l 0))
-      (declare (type (unsigned-byte 64) acc-f acc-l last-f last-l))
-      (loop for k of-type fixnum from 0 below low
-            do (multiple-value-bind (pf pl pn) (%gl-compile-node b body)
-                 (declare (type (unsigned-byte 64) pf pl))
-                 (%gl-add-follow b acc-l pf)
-                 (when acc-n
-                   (setf acc-f (logior acc-f pf)))
-                 (setf acc-l (if pn (logior acc-l pl) pl)
-                       acc-n (and acc-n pn)
-                       last-f pf
-                       last-l pl)))
-      (%gl-add-follow b last-l last-f)
-      (return-from %gl-compile-repeat (values acc-f acc-l acc-n))))
-  ;; Bounded repetition: low mandatory copies + right-nested (high - low) optionals
+           (type fixnum count))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((acc-f 0)
         (acc-l 0)
-        (acc-n t)
-        (opt (- high low)))
-    (declare (type (unsigned-byte 64) acc-f acc-l)
-             (type fixnum opt))
-    (loop for k of-type fixnum from 0 below low
+        (acc-n t))
+    (declare (type (unsigned-byte 64) acc-f acc-l))
+    (loop repeat count
           do (multiple-value-bind (pf pl pn) (%gl-compile-node b body)
-               (declare (type (unsigned-byte 64) pf pl))
-               (%gl-add-follow b acc-l pf)
-               (when acc-n
-                 (setf acc-f (logior acc-f pf)))
-               (setf acc-l (if pn (logior acc-l pl) pl)
-                     acc-n (and acc-n pn))))
-    (when (plusp opt)
-      ;; Allocate copies left-to-right so sequential edges sit on shift1-mask.
-      (let ((fs (make-array opt :element-type '(unsigned-byte 64)))
-            (ls (make-array opt :element-type '(unsigned-byte 64)))
-            (ns (make-array opt :initial-element nil)))
-        (loop for k of-type fixnum from 0 below opt
-              do (multiple-value-bind (pf pl pn) (%gl-compile-node b body)
-                   (setf (aref fs k) pf
-                         (aref ls k) pl
-                         (aref ns k) pn)))
-        ;; Fold right-nested optionals (B_0 (B_1 ... (B_{opt-1})?)?)?
-        (let ((r-f (aref fs (1- opt)))
-              (r-l (aref ls (1- opt))))
-          (declare (type (unsigned-byte 64) r-f r-l))
-          (loop for k of-type fixnum from (- opt 2) downto 0
-                do (%gl-add-follow b (aref ls k) r-f)
-                   (setf r-f (if (aref ns k)
-                                 (logior (aref fs k) r-f)
-                                 (aref fs k))
-                         r-l (logior (aref ls k) r-l)))
-          (%gl-add-follow b acc-l r-f)
-          (when acc-n
-            (setf acc-f (logior acc-f r-f)))
-          (setf acc-l (logior acc-l r-l)))))
+               (multiple-value-setq (acc-f acc-l acc-n)
+                 (%gl-concat b acc-f acc-l acc-n pf pl pn))))
     (values acc-f acc-l acc-n)))
+
+(defun %gl-compile-at-least (b body low)
+  "Compile BODY repeated LOW or more times, LOW being at least one: LOW copies,
+the last of which may repeat."
+  (declare (type gl-builder b)
+           (type fixnum low))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (multiple-value-bind (first last nullable)
+      (%gl-compile-copies b body (1- low))
+    (multiple-value-bind (pf pl pn) (%gl-compile-node b body)
+      (declare (type (unsigned-byte 64) pf pl))
+      (%gl-add-follow b pl pf)
+      (%gl-concat b first last nullable pf pl pn))))
+
+(defun %gl-compile-optionals (b body count)
+  "Compile COUNT optional copies of BODY nested to the right, as in
+(B (B (B)?)?)?, COUNT being at least one.  Returns the first and last
+positions; the whole can always match the empty string."
+  (declare (type gl-builder b)
+           (type fixnum count))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  ;; The copies are made left to right so that sequential edges sit on the
+  ;; shift-by-one mask.
+  (let ((fs (make-array count :element-type '(unsigned-byte 64)))
+        (ls (make-array count :element-type '(unsigned-byte 64)))
+        (ns (make-array count :initial-element nil)))
+    (loop for k of-type fixnum from 0 below count
+          do (multiple-value-bind (pf pl pn) (%gl-compile-node b body)
+               (setf (aref fs k) pf
+                     (aref ls k) pl
+                     (aref ns k) pn)))
+    (loop with first of-type (unsigned-byte 64) = (aref fs (1- count))
+          with last of-type (unsigned-byte 64) = (aref ls (1- count))
+          for k of-type fixnum from (- count 2) downto 0
+          do (%gl-add-follow b (aref ls k) first)
+             (setf first (if (aref ns k)
+                             (logior (aref fs k) first)
+                             (aref fs k))
+                   last (logior (aref ls k) last))
+          finally (return (values first last)))))
+
+(defun %gl-compile-repeat (b body low high)
+  "Compile BODY repeated LOW to HIGH times; a negative HIGH means no limit."
+  (declare (type gl-builder b)
+           (type fixnum low high))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (cond
+    ((= high 0) (values 0 0 t))
+    ((and (< high 0) (= low 0)) (%gl-compile-star b body))
+    ((< high 0) (%gl-compile-at-least b body low))
+    (t
+     ;; LOW copies that must match, then HIGH - LOW optional ones.
+     (multiple-value-bind (first last nullable)
+         (%gl-compile-copies b body low)
+       (if (> high low)
+           (multiple-value-bind (opt-f opt-l)
+               (%gl-compile-optionals b body (- high low))
+             (%gl-concat b first last nullable opt-f opt-l t))
+           (values first last nullable))))))
 
 (defun %gl-compile-node (b node)
   (declare (type gl-builder b)
@@ -376,10 +405,164 @@
           (values pf (and (member kind '(:byte :bytes2 :bytes4)) t))
           (values nil nil)))))
 
+(defun %gl-searchable-p (b init accept nullable)
+  "True if the positions in B make an automaton that can search for lines, given
+its INIT and ACCEPT masks and whether the pattern is NULLABLE."
+  (declare (type gl-builder b)
+           (type (unsigned-byte 64) init accept)
+           (type boolean nullable))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((eol-mask (glb-eol-mask b))
+        (follow (glb-follow b)))
+    (not (or nullable
+             (zerop (glb-count b))
+             (zerop init)
+             (zerop accept)
+             (logtest init eol-mask)
+             ;; A $ position must be the end of the match.
+             (loop for q of-type fixnum from 0 below (glb-count b)
+                   thereis (and (logbitp q eol-mask)
+                                (plusp (aref follow q))))))))
+
+(defun %gl-prune-accept (b accept)
+  "Remove the edges leaving the ACCEPT positions, as a search stops there."
+  (declare (type gl-builder b)
+           (type (unsigned-byte 64) accept))
+  (let ((follow (glb-follow b)))
+    (loop for q of-type fixnum from 0 below (glb-count b)
+          when (logbitp q accept)
+            do (setf (aref follow q) 0))))
+
+(defun %gl-wire-bail (b init)
+  "If some position of B can match multi-byte UTF-8, add the bail bit 63 to the
+high bytes, to INIT and to the edges leading to such a position.  Returns the
+new INIT and whether the bail bit is in use."
+  (declare (type gl-builder b)
+           (type (unsigned-byte 64) init))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((mb-mask (glb-mb-mask b))
+        (reach (glb-reach b))
+        (follow (glb-follow b)))
+    (unless (and (glb-utf8 b) (plusp mb-mask))
+      (return-from %gl-wire-bail (values init nil)))
+    (loop for byte from 128 below 256
+          do (setf (aref reach byte)
+                   (logior (aref reach byte) +glushkov-bail-bit+)))
+    (loop for q of-type fixnum from 0 below (glb-count b)
+          when (logtest (aref follow q) mb-mask)
+            do (setf (aref follow q)
+                     (logior (aref follow q) +glushkov-bail-bit+)))
+    (values (if (logtest init mb-mask)
+                (logior init +glushkov-bail-bit+)
+                init)
+            t)))
+
+(defun %gl-add-exception (groups dst src-bit)
+  "Add SRC-BIT to the sources in GROUPS that share the targets DST.  GROUPS is
+an alist of (DST . SRC), newest first.  Returns the alist."
+  (declare (type list groups)
+           (type (unsigned-byte 64) dst src-bit))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((cell (assoc dst groups)))
+    (cond
+      (cell
+       (setf (cdr cell) (logior (cdr cell) src-bit))
+       groups)
+      (t (acons dst src-bit groups)))))
+
+(defun %gl-decompose (b)
+  "Split the edges of B into the positions with an edge to themselves, those
+with an edge to the next one, and the rest.  Returns the two masks and the rest
+as an alist of (DST . SRC)."
+  (declare (type gl-builder b))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (loop with follow = (glb-follow b)
+        with self of-type (unsigned-byte 64) = 0
+        with shift1 of-type (unsigned-byte 64) = 0
+        with groups = nil
+        for q of-type fixnum from 0 below (glb-count b)
+        for f of-type (unsigned-byte 64) = (aref follow q)
+        for bit-q of-type (unsigned-byte 64) = (ash 1 q)
+        for bit-next of-type (unsigned-byte 64) = (if (< q 62) (ash 1 (1+ q)) 0)
+        when (plusp f)
+          do (when (logtest f bit-q)
+               (setf self (logior self bit-q)
+                     f (logandc2 f bit-q)))
+             (when (and (plusp bit-next) (logtest f bit-next))
+               (setf shift1 (logior shift1 bit-q)
+                     f (logandc2 f bit-next)))
+             (when (plusp f)
+               (setf groups (%gl-add-exception groups f bit-q)))
+        finally (return (values self shift1 (nreverse groups)))))
+
+(defun %gl-choose-shape (self shift1 exc-count count accept)
+  "Name the step kernel for an automaton of COUNT positions with the SELF,
+SHIFT1 and ACCEPT masks and EXC-COUNT groups of other edges."
+  (declare (type (unsigned-byte 64) self shift1 accept)
+           (type fixnum exc-count count))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((pure-shift (and (zerop self)
+                         (< count 63)
+                         (= shift1 (logandc2 (1- (ash 1 count)) accept)))))
+    (case exc-count
+      (0 (if pure-shift :shift-pure :shift))
+      (1 (if pure-shift :exc1-pure :exc1))
+      (2 :exc2)
+      (t :general))))
+
+(defun %gl-finish (b init accept has-bail self shift1 groups)
+  "Build the GLUSHKOV-NFA from the parts made by the functions above."
+  (declare (type gl-builder b)
+           (type (unsigned-byte 64) init accept self shift1)
+           (type boolean has-bail)
+           (type list groups))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((exc-count (length groups))
+         (srcs (make-array exc-count :element-type '(unsigned-byte 64)))
+         (dsts (make-array exc-count :element-type '(unsigned-byte 64)))
+         (exc-all 0)
+         (reach (glb-reach b))
+         (eol-mask (glb-eol-mask b)))
+    (declare (type (unsigned-byte 64) exc-all eol-mask))
+    (loop for (dst . src) in groups
+          for idx of-type fixnum from 0
+          do (setf (aref srcs idx) src
+                   (aref dsts idx) dst
+                   exc-all (logior exc-all src)))
+    (multiple-value-bind (pf sparse-p)
+        (%gl-build-first-pf reach init eol-mask)
+      (%make-glushkov-nfa
+       :reach reach
+       :init init
+       :accept accept
+       :done (logior accept (if has-bail +glushkov-bail-bit+ 0))
+       :self self
+       :shift1 shift1
+       :exc-count exc-count
+       :exc-all-src exc-all
+       :exc-src0 (if (>= exc-count 1) (aref srcs 0) 0)
+       :exc-dst0 (if (>= exc-count 1) (aref dsts 0) 0)
+       :exc-src1 (if (>= exc-count 2) (aref srcs 1) 0)
+       :exc-dst1 (if (>= exc-count 2) (aref dsts 1) 0)
+       :exc-srcs srcs
+       :exc-dsts dsts
+       :shape (%gl-choose-shape self shift1 exc-count (glb-count b) accept)
+       :has-eol (plusp eol-mask)
+       :first-pf pf
+       :first-sparse-p sparse-p))))
+
 (defun make-glushkov-nfa (regexp)
   "Build an immutable 64-bit GLUSHKOV-NFA for REGEXP, or return NIL if REGEXP
 exceeds 63 positions, is nullable, or uses unsupported assertions/backrefs."
   (declare (type compiled-regexp regexp))
+  ;; Patterns are compiled once, so boxed position masks do not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (/= (re-line-delim regexp) 10)
     (return-from make-glushkov-nfa nil))
   (catch 'glushkov-too-large
@@ -389,100 +572,11 @@ exceeds 63 positions, is nullable, or uses unsupported assertions/backrefs."
       (multiple-value-bind (init accept nullable)
           (%gl-compile-node b (re-ast regexp))
         (declare (type (unsigned-byte 64) init accept))
-        (let ((count (glb-count b))
-              (reach (glb-reach b))
-              (follow (glb-follow b))
-              (mb-mask (glb-mb-mask b))
-              (eol-mask (glb-eol-mask b)))
-          (declare (type fixnum count)
-                   (type (unsigned-byte 64) mb-mask eol-mask))
-          (when (or nullable (zerop count) (zerop init) (zerop accept)
-                    (logtest init eol-mask))
-            (return-from make-glushkov-nfa nil))
-          ;; Terminal $ positions must not have outgoing edges.
-          (loop for q of-type fixnum from 0 below count
-                when (and (logbitp q eol-mask) (plusp (aref follow q)))
-                  do (return-from make-glushkov-nfa nil))
-          ;; Prune outgoing edges from accept positions (boolean search stops on hit).
-          (loop for q of-type fixnum from 0 below count
-                when (logbitp q accept)
-                  do (setf (aref follow q) 0))
-          ;; Wire bit-63 UTF-8 bail when any position can match multi-byte UTF-8.
-          (let ((has-bail (and (glb-utf8 b) (plusp mb-mask))))
-            (when has-bail
-              (loop for byte from 128 below 256
-                    do (setf (aref reach byte)
-                             (logior (aref reach byte) +glushkov-bail-bit+)))
-              (when (logtest init mb-mask)
-                (setf init (logior init +glushkov-bail-bit+)))
-              (loop for q of-type fixnum from 0 below count
-                    when (logtest (aref follow q) mb-mask)
-                      do (setf (aref follow q)
-                               (logior (aref follow q) +glushkov-bail-bit+))))
-            ;; Decompose follow[] into self-mask, shift1-mask, and grouped exceptions.
-            (let ((self 0)
-                  (shift1 0)
-                  (groups nil)
-                  (exc-all 0))
-              (declare (type (unsigned-byte 64) self shift1 exc-all))
-              (loop for q of-type fixnum from 0 below count
-                    for f of-type (unsigned-byte 64) = (aref follow q)
-                    when (plusp f)
-                      do (let ((bit-q (ash 1 q))
-                               (bit-next (if (< q 62) (ash 1 (1+ q)) 0)))
-                           (declare (type (unsigned-byte 64) bit-q bit-next))
-                           (when (logtest f bit-q)
-                             (setf self (logior self bit-q)
-                                   f (logandc2 f bit-q)))
-                           (when (and (plusp bit-next) (logtest f bit-next))
-                             (setf shift1 (logior shift1 bit-q)
-                                   f (logandc2 f bit-next)))
-                           (when (plusp f)
-                             (setf exc-all (logior exc-all bit-q))
-                             (let ((cell (assoc f groups)))
-                               (if cell
-                                   (setf (cdr cell) (logior (cdr cell) bit-q))
-                                   (push (cons f bit-q) groups))))))
-              (setf groups (nreverse groups))
-              (let* ((exc-count (length groups))
-                     (srcs (make-array exc-count :element-type '(unsigned-byte 64)))
-                     (dsts (make-array exc-count :element-type '(unsigned-byte 64)))
-                     (non-accept (logandc2 (1- (ash 1 count)) accept))
-                     (pure-shift (and (zerop self)
-                                      (< count 63)
-                                      (= shift1 non-accept)))
-                     (shape (cond ((= exc-count 0)
-                                   (if pure-shift :shift-pure :shift))
-                                  ((= exc-count 1)
-                                   (if pure-shift :exc1-pure :exc1))
-                                  ((= exc-count 2) :exc2)
-                                  (t :general)))
-                     (done (logior accept (if has-bail +glushkov-bail-bit+ 0))))
-                (loop for (dst . src) in groups
-                      for idx of-type fixnum from 0
-                      do (setf (aref srcs idx) src
-                               (aref dsts idx) dst))
-                (multiple-value-bind (pf sparse-p)
-                    (%gl-build-first-pf reach init eol-mask)
-                  (%make-glushkov-nfa
-                   :reach reach
-                   :init init
-                   :accept accept
-                   :done done
-                   :self self
-                   :shift1 shift1
-                   :exc-count exc-count
-                   :exc-all-src exc-all
-                   :exc-src0 (if (>= exc-count 1) (aref srcs 0) 0)
-                   :exc-dst0 (if (>= exc-count 1) (aref dsts 0) 0)
-                   :exc-src1 (if (>= exc-count 2) (aref srcs 1) 0)
-                   :exc-dst1 (if (>= exc-count 2) (aref dsts 1) 0)
-                   :exc-srcs srcs
-                   :exc-dsts dsts
-                   :shape shape
-                   :has-eol (plusp eol-mask)
-                   :first-pf pf
-                   :first-sparse-p sparse-p))))))))))
+        (when (%gl-searchable-p b init accept nullable)
+          (%gl-prune-accept b accept)
+          (multiple-value-bind (init has-bail) (%gl-wire-bail b init)
+            (multiple-value-bind (self shift1 groups) (%gl-decompose b)
+              (%gl-finish b init accept has-bail self shift1 groups))))))))
 
 ;;; Static DFA-explosion detection
 
