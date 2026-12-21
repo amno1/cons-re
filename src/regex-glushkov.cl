@@ -1013,46 +1013,46 @@ first matching line, or END if no line matches."
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end window)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((from start)
-        (size (max +glushkov-first-window+ window))
-        (sparse-pf (and (gl-first-sparse-p g) (gl-first-pf g))))
-    (declare (type fixnum from size))
-    (loop
-      (when (>= from end)
-        (return (values end size)))
-      ;; Fast SIMD jump over dead stretches when the initial byte set is small.
-      (when sparse-pf
-        (let ((h (run-sap-byte-prefilter (pf-kind sparse-pf) (pf-lit sparse-pf)
-                                         sap from end t)))
-          (declare (type fixnum h))
-          (when (< h 0)
-            (return (values end (min +glushkov-last-window+ (* 2 size)))))
-          (setf from h)))
-      (let ((stop (%gl-window-end sap from end size)))
-        (declare (type fixnum stop))
-        (multiple-value-bind (hit final-s)
-            (if (and (> size +glushkov-first-window+) (>= (- stop from) 512))
-                (%gl-run-window g sap from stop)
-                (%gl-run-single g sap from stop 0))
-          (declare (type fixnum hit)
-                   (type (unsigned-byte 64) final-s))
-          (when (< hit stop)
-            (let* ((dist (- hit from))
-                   (next-win (if (< dist 128)
-                                 +glushkov-first-window+
-                                 (min +glushkov-last-window+
-                                      (max 1024 (* 4 dist))))))
-              (declare (type fixnum dist next-win))
-              (return (values hit next-win))))
-          (setf size (min +glushkov-last-window+ (* 2 size)))
-          (when (= stop end)
-            (return
-              (if (and (gl-has-eol g)
-                       (> end start)
-                       (/= (sb-sys:sap-ref-8 sap (1- end)) 10)
-                       (%gl-step-eol-p g final-s))
-                  (values (1- end) +glushkov-first-window+)
-                  (values end size))))
-          (setf from stop))))))
+  (loop
+    with from of-type fixnum = start
+    with size of-type fixnum = (max +glushkov-first-window+ window)
+    with sparse-pf = (and (gl-first-sparse-p g) (gl-first-pf g))
+    do
+       (when (>= from end)
+         (return (values end size)))
+       ;; Fast SIMD jump over dead stretches when the initial byte set is small.
+       (when sparse-pf
+         (let ((h (run-sap-byte-prefilter (pf-kind sparse-pf) (pf-lit sparse-pf)
+                                          sap from end t)))
+           (declare (type fixnum h))
+           (when (< h 0)
+             (return (values end (min +glushkov-last-window+ (* 2 size)))))
+           (setf from h)))
+       (let ((stop (%gl-window-end sap from end size)))
+         (declare (type fixnum stop))
+         (multiple-value-bind (hit final-s)
+             (if (and (> size +glushkov-first-window+) (>= (- stop from) 512))
+                 (%gl-run-window g sap from stop)
+                 (%gl-run-single g sap from stop 0))
+           (declare (type fixnum hit)
+                    (type (unsigned-byte 64) final-s))
+           (when (< hit stop)
+             (let* ((dist (- hit from))
+                    (next-win (if (< dist 128)
+                                  +glushkov-first-window+
+                                  (min +glushkov-last-window+
+                                       (max 1024 (* 4 dist))))))
+               (declare (type fixnum dist next-win))
+               (return (values hit next-win))))
+           (setf size (min +glushkov-last-window+ (* 2 size)))
+           (when (= stop end)
+             (return
+               (if (and (gl-has-eol g)
+                        (> end start)
+                        (/= (sb-sys:sap-ref-8 sap (1- end)) 10)
+                        (%gl-step-eol-p g final-s))
+                   (values (1- end) +glushkov-first-window+)
+                   (values end size))))
+           (setf from stop)))))
 
 ;;; regex-glushkov.cl ends here
