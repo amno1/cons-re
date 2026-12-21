@@ -2,19 +2,21 @@
 
 A regular expression engine for Common Lisp (SBCL) implementing POSIX Basic and Extended Regular Expressions (BRE and ERE) with GNU extensions. It was written to power `cons-grep` and `cons-sed`, and depends only on `sb-simd` and `character-classes`.
 
-This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand and process repeated, until it met the author's standards. It started it's life as part of conslib, but it has been refactored out as a standalone library so it can be used without using conslib.
+This library was developed with heavy assistance from multiple LLMs, then reviewed, edited, refactored, and iterated on by hand until it met the author's standards. It started its life as part of `conslib`, and was later factored out as a standalone library so it can be used independently.
 
 ## Overview
 
 `cons-re` supports BRE and ERE in either GNU syntax or strict POSIX mode (`:posix`), with optional longest-match semantics (`:longest`), case folding, capture groups, and back-references. It is UTF-8 aware and uses POSIX character class tables generated from glibc's `C.UTF-8` locale.
 
-Matching operates directly on bytes in memory—through either an octet vector or a `system-area-pointer`—so files can be memory-mapped and searched in place without copying. Behind a single interface sit a bytecode VM in Lisp, an NFA, a lazy DFA for fast line filtering, and an x86-64 JIT compiler. Prefilters scan ahead for rare bytes or required literals using AVX2 or AVX-512 when available, alongside a Teddy matcher for searching many fixed strings at once.
+Matching operates directly on bytes in memory—through either an octet vector or a `system-area-pointer`—so files can be memory-mapped and searched in place without copying. 
+
+Like other modern regex engines, this is a combination of different techniques: a zero-consing bytecode VM in Lisp, a Thompson NFA, a lazy line DFA, a 64-bit bit-parallel Glushkov NFA, and an x86-64 JIT compiler. Prefilters scan ahead for rare bytes, required literals, bounded or unbounded leading character-class runs, and multi-literal alternations (Teddy) using AVX-512, AVX2, or portable 64-bit SWAR kernels.
 
 For a map of the source, with the files that make up each part and flowcharts of how a search runs, see [docs/overview.md](docs/overview.md).
 
 ## Requirements and loading
 
-`cons-re` requires SBCL on x86-64 Linux with `sb-simd`, plus the `character-classes` library. The JIT and SIMD kernels are currently x86-64 Linux only, though patches for other platforms are welcome. AVX-512 acceleration is used when SBCL provides the mask operations (as in the `sbcl-512` fork); stock SBCL uses AVX2, or falls back to scalar code if SIMD is unavailable.
+`cons-re` targets SBCL with `sb-simd`. You will also `[character-classes](https://github.com/amno1/character-classes)` library. All compiled SIMD and SWAR kernels are emitted into the binary and selected at run time via CPUID: AVX-512 is used when SBCL provides AVX-512BW mask operations (as in the `[sbcl-512](https://github.com/amno1/sbcl/actions)` fork), stock SBCL on x86-64 uses AVX2, and builds without SIMD fall back to portable 64-bit SWAR on little-endian hosts (or scalar code otherwise). The native JIT compiler is currently x86-64 Linux only; other platforms fall back to the Lisp VM (much slower). Patches for other architectures are welcome.
 
 Clone this repository and `character-classes` somewhere ASDF can find them, then load the system:
 
@@ -24,7 +26,7 @@ Clone this repository and `character-classes` somewhere ASDF can find them, then
 
 ## Using cons-re
 
-`cons-re` is a library for matching regular expressions against raw bytes in Common Lisp programs. If you want command-line utilities, or repl-friendly functions, use `cons-grep` and `cons-sed`. These are clones of GNU `grep` and GNU `sed` built on top of it, and designed to be compiled and used both from Lisp programs and as standalone utilities. You probably don't want to use `cons-re` directly from your programs, unless you are designing something like a search utility yourself.
+`cons-re` is a library for matching regular expressions against raw bytes in Common Lisp programs. If you want command-line utilities or REPL-friendly functions, use `cons-grep` and `cons-sed`. Those are clones of GNU `grep` and GNU `sed` built on top of it, designed to be compiled and used both from Lisp programs and as standalone utilities. You probably do not want to use `cons-re` directly unless you are building a search tool of your own.
 
 ### Compiling and searching
 
@@ -54,11 +56,11 @@ For code that repeatedly compiles the same patterns, `cached-compile-regexp` acc
 
 ### Scanning whole files and string sets
 
-For bulk scanning, the library provides specialized engines beyond plain search. `make-line-dfa` and `dfa-search` quickly locate the next line in a buffer that may match, and `make-line-counter` counts matching lines directly. To search for many fixed strings at once, use `make-string-set` with `string-set-next`. The `cons-grep` source shows how these pieces fit together in practice.
+For bulk scanning, the library provides specialized engines beyond plain search. `make-line-dfa` and `dfa-search` quickly locate the next line in a buffer that may match, automatically switching to the 64-bit bit-parallel Glushkov NFA (`make-glushkov-nfa` / `glushkov-search`) for patterns with DFA-exploding bounded repeats or whenever the lazy state table overflows; `fork-line-dfa` clones per-thread DFA state while sharing the immutable Glushkov tables. For single-set runs or end-of-line bytes, `make-line-counter` counts matching lines directly without invoking a matcher, and `make-suffix-check` filters lines backwards from a required trailing string. To search for many fixed strings at once, use `make-string-set` (or `make-regexp-string-set`) with `string-set-search` and `string-set-next`. The `cons-grep` source shows how these pieces fit together in practice.
 
 ### Runtime switches
 
-Setting `CONS_RE_NO_JIT=1` disables native machine-code generation. For SIMD dispatch, all compiled tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) are selected at run time via CPUID; `CONS_RE_NO_SIMD=1` selects the portable 64-bit `:swar` tier, and `CONS_RE_SIMD=avx512|avx2|swar|scalar` forces a specific tier (useful for benchmarking or isolating bugs). From Lisp, `*regex-jit-enabled*` and `*regex-simd-backend*` / `*simd-tier*` control the same behavior.
+Setting `CONS_RE_NO_JIT=1` disables native machine-code generation. For SIMD dispatch, all compiled paths (`:avx512`, `:avx2`, `:swar`, `:scalar`) are selected at run time via CPUID; `CONS_RE_NO_SIMD=1` selects the portable 64-bit `:swar` path, and `CONS_RE_SIMD=avx512|avx2|swar|scalar` forces a specific path (useful for benchmarking or isolating bugs). From Lisp, `*regex-jit-enabled*` and `*regex-simd-backend*` / `*simd-tier*` control the same behavior.
 
 ## Tests
 
@@ -66,11 +68,13 @@ Setting `CONS_RE_NO_JIT=1` disables native machine-code generation. For SIMD dis
 make test
 ```
 
-The test suite runs differential test scripts in `tests/`—covering the DFA, prefiltered search, string sets, UTF-8 run scanners, and cross-tier SWAR/SIMD parity (`test-swar.lisp`)—reporting any wrong answers (which should be 0). Past bug fixes and tricky edge cases live in `test-regressions.lisp`.
+The test suite in `tests/` covers the DFA, prefiltered search, string sets, UTF-8 run scanners, and cross-tier SWAR/SIMD parity (`test-swar.lisp`), reporting any wrong answers (which should be 0). Bug fixes and tricky edge cases are in `test-regressions.lisp`.
 
 `tools/gen-classes.lisp` regenerates `src/regex-tables.cl` from glibc's locale tables.
 
-## Limitiations
+## Limitations
+
+`cons-re` is specific to SBCL (relying on `sb-simd`, `sb-sys` pointers, `sb-alien`, and `sb-thread`) rather than portable Common Lisp, and its native JIT compiler currently supports only x86-64 Linux. Non-ASCII character class membership is compiled statically from glibc's `C.UTF-8` locale tables instead of consulting arbitrary runtime locales, and POSIX locale-dependent bracket features such as collating symbols (`[.ch.]`) and equivalence classes (`[=a=]`) are not implemented. The bulk line scanners (`line-dfa`, `glushkov-nfa`, and `string-set`) assume newline (`10`) line delimiters, and the Glushkov NFA handles non-nullable patterns up to 63 positions without back-references or assertions other than terminal `$`; patterns outside those limits fall back transparently to the lazy DFA or backtracking engine.
 
 ## License
 
