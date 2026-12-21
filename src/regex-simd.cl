@@ -1062,17 +1062,160 @@ bytes to candidate literal vectors."
 
 (%define-teddy-forward-dispatch)
 
-(defun simd-find-teddy-sap-backward (sap low high literals stop case-fold
-                                     &optional by-first)
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum low high stop)
-           (type simple-vector literals)
-           (type (or null simple-vector) by-first)
-           (optimize (speed 3) (safety 0)))
-  (loop for i of-type fixnum downfrom (1- high) to low
-        when (teddy-match-at-sap sap i literals stop case-fold by-first)
-          return i
-        finally (return -1)))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %teddy-backward-hits (fn-name base mask-var)
+    "Try each set bit of MASK-VAR from highest to lowest, returning the first
+(rightmost) position where a literal matches."
+    `(loop while (plusp ,mask-var)
+           do (let* ((bit (the (integer 0 63)
+                               (1- (the (integer 1 64) (integer-length ,mask-var)))))
+                     (idx (+ ,base bit)))
+                (declare (type (integer 0 63) bit)
+                         (type fixnum idx))
+                (when (teddy-match-at-sap sap idx literals stop case-fold by-first)
+                  (return-from ,fn-name idx))
+                (setf ,mask-var
+                      (logxor ,mask-var (the (unsigned-byte 64) (ash 1 bit)))))))
+
+  (defun %teddy-backward-loops (fn-name width extra mask-fn)
+    "Scan [low, limit] right-to-left in WIDTH-byte chunks while keeping
+load positions <= stop - (width + extra), leaving unchecked [low, rem-limit]
+for the scalar tail."
+    `(let ((pos (min (the fixnum (- (1+ limit) ,width))
+                     (the fixnum (- stop ,(+ width extra))))))
+       (declare (type fixnum pos))
+       (loop while (>= pos low)
+             do (let ((mask (the (unsigned-byte 64) ,(funcall mask-fn 'pos))))
+                  (declare (type (unsigned-byte 64) mask))
+                  ,(%teddy-backward-hits fn-name 'pos 'mask))
+                (setf rem-limit (1- pos))
+                (decf pos ,width))
+       (when (and (>= rem-limit low)
+                  (<= (the fixnum (+ low ,(+ width extra))) stop)
+                  (<= (the fixnum (+ low ,(1- width))) limit))
+         (let* ((rem-len (the (integer 1 ,(1- width)) (1+ (- rem-limit low))))
+                (keep (1- (the (unsigned-byte 64) (ash 1 rem-len))))
+                (mask (logand (the (unsigned-byte 64) ,(funcall mask-fn 'low))
+                              keep)))
+           (declare (type (integer 1 ,(1- width)) rem-len)
+                    (type (unsigned-byte 64) keep mask))
+           ,(%teddy-backward-hits fn-name 'low 'mask)
+           (setf rem-limit (1- low))))))
+
+  (defun %teddy-backward-triple-search (tier fn-name width)
+    `(sb-sys:with-pinned-objects (wide0 wide1 wide2)
+       (let* ((t0 (sb-sys:vector-sap wide0))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
+              (t1 (sb-sys:vector-sap wide1))
+              (lo1 (%load-8/tier ,tier t1 0))
+              (hi1 (%load-8/tier ,tier t1 64))
+              (t2 (sb-sys:vector-sap wide2))
+              (lo2 (%load-8/tier ,tier t2 0))
+              (hi2 (%load-8/tier ,tier t2 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0)))
+         ,(%teddy-backward-loops
+           fn-name width 2
+           (lambda (at) (%teddy-triple-mask tier at))))))
+
+  (defun %teddy-backward-pair-search (tier fn-name width)
+    `(sb-sys:with-pinned-objects (wide0 wide1)
+       (let* ((t0 (sb-sys:vector-sap wide0))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
+              (t1 (sb-sys:vector-sap wide1))
+              (lo1 (%load-8/tier ,tier t1 0))
+              (hi1 (%load-8/tier ,tier t1 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0)))
+         ,(%teddy-backward-loops
+           fn-name width 1
+           (lambda (at) (%teddy-pair-mask tier at))))))
+
+  (defun %teddy-backward-single-search (tier fn-name width)
+    `(sb-sys:with-pinned-objects (wide0)
+       (let* ((t0 (sb-sys:vector-sap wide0))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0)))
+         ,(%teddy-backward-loops
+           fn-name width 0
+           (lambda (at)
+             `(%lut-mask*/tier ,tier (%load-8/tier ,tier sap ,at)
+                               lo0 hi0 nibble zero-v)))))))
+
+(defmacro %define-teddy-backward-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers :shuffle-only t)
+             for width = (tier-width tier)
+             for fn-name = (%tier-fn-name 'simd-find-teddy-sap-backward tier)
+             collect
+             `(defun ,fn-name (sap low high literals stop case-fold
+                               &optional by-first wide0 wide1 min-len wide2)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum low high stop)
+                         (type simple-vector literals)
+                         (type (or null simple-vector) by-first)
+                         (type (or null (simple-array (unsigned-byte 8) (128)))
+                               wide0 wide1 wide2)
+                         (type (or null fixnum) min-len)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let* ((ml (or min-len 1))
+                       (limit (min (the fixnum (1- high))
+                                   (the fixnum (- stop ml))))
+                       (rem-limit limit))
+                  (declare (type fixnum ml limit rem-limit))
+                  (when (< limit low)
+                    (return-from ,fn-name -1))
+                  ,@(when (plusp width)
+                      `((when (and wide0 (>= (the fixnum (- (1+ limit) low)) ,width))
+                          (cond
+                            ((and wide2 wide1 (>= ml 3))
+                             ,(%teddy-backward-triple-search tier fn-name width))
+                            ((and wide1 (>= ml 2))
+                             ,(%teddy-backward-pair-search tier fn-name width))
+                            (t
+                             ,(%teddy-backward-single-search tier fn-name width))))))
+                  (if wide0
+                      (loop for cand of-type fixnum from rem-limit downto low
+                            when (and (teddy-first-byte-p wide0 (sb-sys:sap-ref-8 sap cand))
+                                      (teddy-match-at-sap sap cand literals stop case-fold by-first))
+                              do (return-from ,fn-name cand))
+                      (loop for cand of-type fixnum from rem-limit downto low
+                            when (teddy-match-at-sap sap cand literals stop case-fold by-first)
+                              do (return-from ,fn-name cand)))
+                  -1)))))
+
+(%define-teddy-backward-tiers)
+
+(defmacro %define-teddy-backward-dispatch ()
+  `(progn
+     (declaim (ftype (function * (values fixnum &optional)) simd-find-teddy-sap-backward))
+     (defun simd-find-teddy-sap-backward (sap low high literals stop case-fold
+                                          &optional by-first wide0 wide1 min-len wide2)
+       "Return the rightmost place in [LOW, HIGH) where one of LITERALS matches
+with end <= STOP, or -1.  Optional WIDE0, WIDE1, WIDE2 are the 128-byte nibble
+tables for the first three bytes and MIN-LEN is the shortest literal length."
+       (declare (type sb-sys:system-area-pointer sap)
+                (type fixnum low high stop)
+                (type simple-vector literals)
+                (type (or null simple-vector) by-first)
+                (type (or null (simple-array (unsigned-byte 8) (128)))
+                      wide0 wide1 wide2)
+                (type (or null fixnum) min-len))
+       (case (simd-tier)
+         ,@(loop for tier in (compiled-tiers :shuffle-only t)
+                 unless (eq tier :scalar)
+                   collect `(,tier (,(%tier-fn-name 'simd-find-teddy-sap-backward tier)
+                                    sap low high literals stop case-fold
+                                    by-first wide0 wide1 min-len wide2)))
+         (t (,(%tier-fn-name 'simd-find-teddy-sap-backward :scalar)
+             sap low high literals stop case-fold
+             by-first wide0 wide1 min-len wide2))))))
+
+(%define-teddy-backward-dispatch)
 
 ;;; 8-way unrolled byte counting over SAP & branchless 1->1 byte transform
 
@@ -2253,7 +2396,9 @@ The string is looked for, and the run is followed back from it."
         (simd-find-teddy-sap-backward
          sap low (1+ (min high (- stop min-len)))
          literals stop (pf-case-fold pf)
-         (pf-teddy-by-first pf)))))
+         (pf-teddy-by-first pf)
+         (pf-teddy-wide0 pf) (pf-teddy-wide1 pf) min-len
+         (pf-teddy-wide2 pf)))))
 
 (declaim (ftype (function (compiled-regexp sb-sys:system-area-pointer
                            fixnum fixnum fixnum fixnum fixnum)

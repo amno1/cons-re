@@ -269,7 +269,123 @@
           (dolist (tier tiers)
             (check (list 'string-set tier)
                    (with-tier tier (string-set-search set tsap 0 (length text)))
-                   ws)))))))
+                   ws)))))
+  ;; Backward Teddy parity across 1-, 2-, and 3+-byte literal sets, overlapping hits,
+  ;; chunk boundaries (63/64/limit), limit = stop - 2, and short/empty spans.
+  (flet ((to-lits (strs cf)
+           (coerce (mapcar (lambda (s)
+                             (let ((v (sb-ext:string-to-octets s :external-format :utf-8)))
+                               (if cf
+                                   (map 'ub8-vector (lambda (b) (if (<= 65 b 90) (+ b 32) b)) v)
+                                   v)))
+                           strs)
+                   'simple-vector)))
+    (dolist (spec '((("ERROR" "WARN" "FATAL" "INFO") nil)
+                    (("ERROR" "WARN" "FATAL" "INFO") t)
+                    (("ab" "bc" "cd") nil)
+                    (("ab" "bc" "cd") t)
+                    (("x" "y") nil)))
+      (destructuring-bind (strs cf) spec
+        (let* ((lits (to-lits strs cf))
+               (min-len (reduce #'min lits :key #'length))
+               (wide0 (cons-re::teddy-fill-pos-tables lits 0 cf))
+               (wide1 (when (>= min-len 2) (cons-re::teddy-fill-pos-tables lits 1 cf)))
+               (wide2 (when (>= min-len 3) (cons-re::teddy-fill-pos-tables lits 2 cf)))
+               (by-first (cons-re::teddy-by-first-table lits cf))
+               (raw (concatenate 'string
+                                 (make-string 10 :initial-element #\z)
+                                 "abcdINFO"
+                                 (make-string 46 :initial-element #\.)
+                                 "WARNERROR"
+                                 (make-string 54 :initial-element #\.)
+                                 "xFATALyabcbcd"
+                                 (make-string 20 :initial-element #\q)))
+               (buf (sb-ext:string-to-octets raw :external-format :utf-8))
+               (len (length buf))
+               (bt (remove :swar tiers)))
+          (sb-sys:with-pinned-objects (buf)
+            (let ((sap (sb-sys:vector-sap buf)))
+              ;; Exhaustive interesting windows including short spans and stop-2 limits
+              (dolist (low (list 0 1 7 10 31 32 62 63 64 96 127 len))
+                (dolist (high (list low (min len (+ low 1)) (min len (+ low 15))
+                                    (min len (+ low 32)) (min len (+ low 64))
+                                    64 65 66 72 (- len 2) (- len 1) len))
+                  (let ((lo (min low len))
+                        (hi (min high len)))
+                    (when (<= lo hi)
+                      (dolist (stop (list hi (min len (1+ hi)) (min len (+ hi 2)) len))
+                        (let ((want (with-tier :scalar
+                                      (cons-re::simd-find-teddy-sap-backward
+                                       sap lo hi lits stop cf by-first wide0 wide1 min-len wide2))))
+                          (dolist (tier bt)
+                            (check (list 'teddy-bwd tier strs cf lo hi stop)
+                                   (with-tier tier
+                                     (cons-re::simd-find-teddy-sap-backward
+                                      sap lo hi lits stop cf by-first wide0 wide1 min-len wide2))
+                                   want))))))))
+              ;; Legacy 6/7-arg call without nibble LUTs
+              (let ((want (with-tier :scalar
+                            (cons-re::simd-find-teddy-sap-backward sap 0 len lits len cf by-first))))
+                (dolist (tier bt)
+                  (check (list 'teddy-bwd-legacy tier strs cf)
+                         (with-tier tier
+                           (cons-re::simd-find-teddy-sap-backward sap 0 len lits len cf by-first))
+                         want)))))))
+    ;; Overlapping hits inside a single 64-byte chunk: must return rightmost
+    (let* ((lits (to-lits '("ab" "bc" "ba") nil))
+           (wide0 (cons-re::teddy-fill-pos-tables lits 0 nil))
+           (wide1 (cons-re::teddy-fill-pos-tables lits 1 nil))
+           (by-first (cons-re::teddy-by-first-table lits nil))
+           (buf (sb-ext:string-to-octets
+                 (concatenate 'string (make-string 10 :initial-element #\z)
+                              "abcbabc"
+                              (make-string 50 :initial-element #\z))
+                 :external-format :utf-8))
+           (len (length buf)))
+      (sb-sys:with-pinned-objects (buf)
+        (let* ((sap (sb-sys:vector-sap buf))
+               (want (with-tier :scalar
+                      (cons-re::simd-find-teddy-sap-backward
+                       sap 0 len lits len nil by-first wide0 wide1 2 nil))))
+          ;; "abcbabc" starts at 10; last match is "bc" at 15
+          (check 'teddy-bwd-overlap-exact want 15)
+          (dolist (tier (remove :swar tiers))
+            (check (list 'teddy-bwd-overlap tier)
+                   (with-tier tier
+                     (cons-re::simd-find-teddy-sap-backward
+                      sap 0 len lits len nil by-first wide0 wide1 2 nil))
+                   want)))))
+    ;; Hit straddling 63/64 boundary and limit = stop - 2
+    (let* ((lits (to-lits '("ab" "bc") nil))
+           (wide0 (cons-re::teddy-fill-pos-tables lits 0 nil))
+           (wide1 (cons-re::teddy-fill-pos-tables lits 1 nil))
+           (by-first (cons-re::teddy-by-first-table lits nil))
+           (buf (sb-ext:string-to-octets
+                 (concatenate 'string (make-string 63 :initial-element #\z)
+                              "ab"
+                              (make-string 1 :initial-element #\z))
+                 :external-format :utf-8)))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf)))
+          (dolist (tier (cons :scalar (remove :swar tiers)))
+            ;; len=66, hit "ab" at 63..65, high=65 (limit=64=stop-2)
+            (check (list 'teddy-bwd-straddle-63 tier)
+                   (with-tier tier
+                     (cons-re::simd-find-teddy-sap-backward
+                      sap 0 65 lits 66 nil by-first wide0 wide1 2 nil))
+                   63)
+            ;; high=64 (limit=63), hit "ab" at 63..65
+            (check (list 'teddy-bwd-limit-63 tier)
+                   (with-tier tier
+                     (cons-re::simd-find-teddy-sap-backward
+                      sap 0 64 lits 65 nil by-first wide0 wide1 2 nil))
+                   63)
+            ;; stop=64 cuts off 'b' at 64 -> must return -1
+            (check (list 'teddy-bwd-cutoff tier)
+                   (with-tier tier
+                     (cons-re::simd-find-teddy-sap-backward
+                      sap 0 64 lits 64 nil by-first wide0 wide1 2 nil))
+                   -1)))))))))
 
 (defun check-utf8-valid (tiers)
   (labels ((encode-utf8-raw (cp)
