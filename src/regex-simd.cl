@@ -2278,71 +2278,6 @@ else return the highest failing offset in [LO, HI)."
       (:space
        `(%swar-utf8-syntax-ascii-mask :space v delim-v))))
 
-  (defun %emit-lead-avx512-loop (fn-name kind p rem-zero-p)
-    "Emit a straight-line 64-bit prev-carry doubling loop for :AVX512,
-specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
-    (let ((need-p (or (plusp p) (not rem-zero-p))))
-      `(loop while (<= (+ i 64) end)
-             do (let* ((v (%load-8/tier :avx512 sap i))
-                       (cs (the (unsigned-byte 64) ,(%lead-cs-mask-expr :avx512 kind)))
-                       (r (logior (ldb (byte 64 0) (ash cs 1)) (ash prev -63)))
-                       ,@(when need-p
-                           `((p (ldb (byte 64 0) (ash prev 1))))))
-                  (declare (type (unsigned-byte 64) cs r ,@(when need-p '(p))))
-                  (setf prev cs)
-                  ,@(loop for m from 0 below p
-                          for step = (ash 1 m)
-                          for update-p = (or (< m (1- p)) (not rem-zero-p))
-                          collect (if update-p
-                                      `(setf r (logand r (logior (ldb (byte 64 0) (ash r ,step))
-                                                                 (ash p ,(- step 64))))
-                                             p (logand p (ldb (byte 64 0) (ash p ,step))))
-                                      `(setf r (logand r (logior (ldb (byte 64 0) (ash r ,step))
-                                                                 (ash p ,(- step 64)))))))
-                  ,@(unless rem-zero-p
-                      `((setf r (logand r (logior (ldb (byte 64 0)
-                                                       (ash r (the (integer 1 31) lm-rem)))
-                                                  (ash p (the (integer -63 -33)
-                                                              (- lm-rem 64))))))))
-                  (when (plusp r)
-                    (let* ((x-mask (the (unsigned-byte 64)
-                                        (%mask-8=/tier :avx512
-                                                       (%or-8/tier :avx512 v fold-v)
-                                                       target)))
-                           (cands (logand x-mask r)))
-                      (declare (type (unsigned-byte 64) x-mask cands))
-                      (when (plusp cands)
-                        (return-from ,fn-name (the fixnum (+ i (the (mod 64) (ftzcnt cands)))))))))
-                (incf i 64))))
-
-  (defun %emit-lead-avx2-loop (fn-name kind p rem-zero-p)
-    "Emit a straight-line single-u64 prev-carry doubling loop for :AVX2,
-specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
-    `(loop while (<= (+ i 32) end)
-           do (let* ((v (%load-8/tier :avx2 sap i))
-                     (cs (the (unsigned-byte 32) ,(%lead-cs-mask-expr :avx2 kind)))
-                     (r (logior (ldb (byte 64 0) (ash cs 32)) prev)))
-                (declare (type (unsigned-byte 32) cs)
-                         (type (unsigned-byte 64) r))
-                (setf prev cs)
-                ,@(loop for m from 0 below p
-                        for step = (ash 1 m)
-                        collect `(setf r (logand r (ldb (byte 64 0) (ash r ,step)))))
-                ,@(unless rem-zero-p
-                    `((setf r (logand r (ldb (byte 64 0) (ash r (the (integer 1 15) lm-rem)))))))
-                (let ((r32 (ldb (byte 32 31) r)))
-                  (declare (type (unsigned-byte 32) r32))
-                  (when (plusp r32)
-                    (let* ((x-mask (the (unsigned-byte 32)
-                                        (%mask-8=/tier :avx2
-                                                       (%or-8/tier :avx2 v fold-v)
-                                                       target)))
-                           (cands (logand x-mask r32)))
-                      (declare (type (unsigned-byte 32) x-mask cands))
-                      (when (plusp cands)
-                        (return-from ,fn-name (the fixnum (+ i (the (mod 32) (ftzcnt cands))))))))))
-              (incf i 32)))
-
   (defun %lead-doubling-forms (p rem-zero-p)
     "The forms that narrow R to the ends of long enough runs, by doubling P
 times and then by the remainder unless REM-ZERO-P."
@@ -2352,6 +2287,79 @@ times and then by the remainder unless REM-ZERO-P."
       ,@(unless rem-zero-p
           '((setf r (logand r (ldb (byte 64 0)
                                    (ash r (the (integer 1 15) lm-rem)))))))))
+
+  (defun %lead-target-mask-form (tier width)
+    "The mask of the bytes of V that are the byte searched for."
+    `(the (unsigned-byte ,width)
+          (%mask-8=/tier ,tier (%or-8/tier ,tier v fold-v) target)))
+
+  (defun %lead-run-end-check (fn-name tier width ends)
+    "Return the first position that is the target byte and has its bit in the
+variable ENDS, which marks where a long enough run has just ended."
+    `(when (plusp ,ends)
+       (let* ((x-mask ,(%lead-target-mask-form tier width))
+              (cands (logand x-mask ,ends)))
+         (declare (type (unsigned-byte ,width) x-mask cands))
+         (when (plusp cands)
+           (return-from ,fn-name
+             (the fixnum (+ i (the (mod ,width) (ftzcnt cands)))))))))
+
+  (defun %lead-avx512-doubling-forms (p rem-zero-p)
+    "Like %LEAD-DOUBLING-FORMS, for a 64 byte block, where the bits that R
+takes from the previous block are kept in the variable P."
+    (flet ((narrow (step)
+             `(logand r (logior (ldb (byte 64 0) (ash r ,step))
+                                (ash p ,(- step 64))))))
+      `(,@(loop for m from 0 below p
+                for step = (ash 1 m)
+                ;; The last doubling need not update P if nothing reads it.
+                collect (if (or (< m (1- p)) (not rem-zero-p))
+                            `(setf r ,(narrow step)
+                                   p (logand p (ldb (byte 64 0)
+                                                    (ash p ,step))))
+                            `(setf r ,(narrow step))))
+        ,@(unless rem-zero-p
+            '((setf r (logand r (logior
+                                 (ldb (byte 64 0)
+                                      (ash r (the (integer 1 31) lm-rem)))
+                                 (ash p (the (integer -63 -33)
+                                             (- lm-rem 64)))))))))))
+
+  (defun %emit-lead-avx512-loop (fn-name kind p rem-zero-p)
+    "Emit a straight-line 64-bit prev-carry doubling loop for :AVX512,
+specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
+    (let ((need-p (or (plusp p) (not rem-zero-p))))
+      `(loop while (<= (+ i 64) end)
+             do (let* ((v (%load-8/tier :avx512 sap i))
+                       (cs (the (unsigned-byte 64)
+                                ,(%lead-cs-mask-expr :avx512 kind)))
+                       (r (logior (ldb (byte 64 0) (ash cs 1))
+                                  (ash prev -63)))
+                       ,@(when need-p
+                           '((p (ldb (byte 64 0) (ash prev 1))))))
+                  (declare (type (unsigned-byte 64) cs r
+                                 ,@(when need-p '(p))))
+                  (setf prev cs)
+                  ,@(%lead-avx512-doubling-forms p rem-zero-p)
+                  ,(%lead-run-end-check fn-name :avx512 64 'r))
+                (incf i 64))))
+
+  (defun %emit-lead-avx2-loop (fn-name kind p rem-zero-p)
+    "Emit a straight-line single-u64 prev-carry doubling loop for :AVX2,
+specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
+    `(loop while (<= (+ i 32) end)
+           do (let* ((v (%load-8/tier :avx2 sap i))
+                     (cs (the (unsigned-byte 32)
+                              ,(%lead-cs-mask-expr :avx2 kind)))
+                     (r (logior (ldb (byte 64 0) (ash cs 32)) prev)))
+                (declare (type (unsigned-byte 32) cs)
+                         (type (unsigned-byte 64) r))
+                (setf prev cs)
+                ,@(%lead-doubling-forms p rem-zero-p)
+                (let ((r32 (ldb (byte 32 31) r)))
+                  (declare (type (unsigned-byte 32) r32))
+                  ,(%lead-run-end-check fn-name :avx2 32 'r32)))
+              (incf i 32)))
 
   (defun %swar-lead-set-words (kind)
     "The forms that gather into CS which of the 32 bytes at I are in the
@@ -2488,10 +2496,7 @@ target once it is long enough.  STEP handles WIDTH bytes."
        (when (plusp run-len)
          ,(%lead-cross-run
            width
-           `((x-mask (the (unsigned-byte ,width)
-                          (%mask-8=/tier ,tier
-                                         (%or-8/tier ,tier v fold-v)
-                                         target)))
+           `((x-mask ,(%lead-target-mask-form tier width))
              (cands (logand x-mask cross-r)))
            '(x-mask cands)
            `((when (plusp cands)
