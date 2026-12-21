@@ -1,4 +1,4 @@
-;;; regex-simd.cl --- AVX-512 / AVX2 / scalar SAP search kernels
+;;; regex-simd.cl --- AVX-512 / AVX2 / SWAR / scalar SAP search kernels
 ;; Copyright (C) 2026  Arthur Miller
 
 ;; This program is free software; you can redistribute it and/or modify
@@ -16,10 +16,11 @@
 
 ;;; Commentary:
 
-;; Zero-copy SIMD search kernels operating directly on raw
+;; Zero-copy SIMD/SWAR search kernels operating directly on raw
 ;; `sb-sys:system-area-pointer' ranges (from mmap or pinned UB8-VECTORs).
-;; Width is chosen at compile time: 64 bytes (AVX-512BW), 32 bytes (AVX2),
-;; or 0 (scalar fallback).  Set CONS_RE_NO_SIMD=1 or `*regex-simd-backend*' to
+;; All compiled tiers (:AVX512, :AVX2, :SWAR, :SCALAR) are emitted at compile
+;; time and selected at run time via CPUID.  Set CONS_RE_NO_SIMD=1 (selects
+;; :SWAR), CONS_RE_SIMD=avx512|avx2|swar|scalar, or `*regex-simd-backend*' to
 ;; override.
 
 ;;; Code:
@@ -29,197 +30,392 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defvar *regex-simd-backend* nil
-    "The instruction set of the search kernels: :avx512, :avx2, or :scalar.")
-  (defun detect-regex-simd-backend ()
-    ;; The SIMD packages may not exist, so the functions are found by name
-    ;; at run time, which is a full call the compiler cannot see through.
-    (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-    (let ((no-simd (sb-ext:posix-getenv "CONS_RE_NO_SIMD")))
-      (when (and no-simd (plusp (length no-simd)))
-        (return-from detect-regex-simd-backend :scalar)))
-    (flet ((has (set)
-             (and (find-package "SB-SIMD-INTERNALS")
-                  (funcall (intern "INSTRUCTION-SET-AVAILABLE-P" "SB-SIMD-INTERNALS")
-                           (funcall (intern "FIND-INSTRUCTION-SET" "SB-SIMD-INTERNALS")
-                                    set)))))
-      (cond ((and (member :cons-re-avx512bw *features*) (has :avx512bw)) :avx512)
-            ((and (find-package "SB-SIMD-AVX2") (has :avx2)) :avx2)
-            (t :scalar))))
-  (unless *regex-simd-backend*
-    (setf *regex-simd-backend* (detect-regex-simd-backend)))
-  (defun simd-backend-p (name)
-    (string-equal *regex-simd-backend* name))
-  (defun regex-simd-width (element-bytes)
-    "Return how many ELEMENT-BYTES elements fit in one vector, or 0 for scalar."
-    (declare (type (integer 1 64) element-bytes))
-    (the (integer 0 64)
-         (floor (the (integer 0 64)
-                     (cond ((simd-backend-p "avx512") 64)
-                           ((simd-backend-p "avx2") 32)
-                           ((simd-backend-p "scalar") 0)
-                           (t (error "Not a SIMD backend: ~S"
-                                     *regex-simd-backend*))))
-                element-bytes))))
+  (defun compiled-avx512-p ()
+    (not (null (member :cons-re-avx512bw *features*))))
+  (defun compiled-avx2-p ()
+    (not (null (find-package "SB-SIMD-AVX2"))))
+  (defun compiled-swar-p ()
+    (eq sb-c:*backend-byte-order* :little-endian))
 
-;;; Backend primitives
+  (defun tier-width (tier)
+    (ecase tier
+      (:avx512 64)
+      (:avx2   32)
+      (:swar    8)
+      (:scalar  0)))
 
-(defmacro %load-8 (sap index)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:u8.64-sap-ref ,sap ,index)
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-sap-ref ,sap ,index)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  (defun tier-mask-bits (tier)
+    (ecase tier
+      (:avx512 64)
+      (:avx2   32)
+      (:swar   64)
+      (:scalar  0)))
 
-(defmacro %broadcast-8 (byte)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:u8.64-broadcast ,byte)
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-broadcast ,byte)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  (defun tier-lane-shift (tier)
+    (if (eq tier :swar) 3 0))
 
-(defmacro %mask-8= (a b)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:m8.64-value (avx512bw:u8.64-mask= ,a ,b))
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-movemask (avx2:u8.32= ,a ,b))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  (defun tier-all-lanes-mask (tier)
+    (ecase tier
+      (:avx512 #xFFFFFFFFFFFFFFFF)
+      (:avx2   #xFFFFFFFF)
+      (:swar   #x8080808080808080)))
 
-(defmacro %mask-range-8 (v lo-v span-v zero-v)
-  "Bitmask of lanes in V with unsigned (V - LO-V) <= SPAN-V."
+  (defun tier-shuffle-p (tier)
+    (or (eq tier :avx512) (eq tier :avx2)))
+
+  (defun compiled-tiers (&key shuffle-only)
+    (append (when (compiled-avx512-p) '(:avx512))
+            (when (compiled-avx2-p)   '(:avx2))
+            (when (and (not shuffle-only) (compiled-swar-p)) '(:swar))
+            '(:scalar)))
+
+  (defun %tier-fn-name (base tier)
+    (intern (format nil "~A/~A" (symbol-name base) (symbol-name tier))
+            (symbol-package base)))
+
+  (defun %lambda-list-call-args (lambda-list)
+    (loop for item in lambda-list
+          unless (member item lambda-list-keywords)
+            collect (if (consp item) (first item) item))))
+
+(defvar *regex-simd-backend* nil
+  "Optional Lisp override for the SIMD tier (:AVX512, :AVX2, :SWAR, :SCALAR, or NIL).")
+
+(defvar *simd-tier* nil
+  "Cached runtime SIMD tier: :AVX512, :AVX2, :SWAR, or :SCALAR.")
+
+(defun %reset-simd-tier ()
+  (setf *simd-tier* nil))
+
+(pushnew '%reset-simd-tier sb-ext:*save-hooks*)
+(pushnew '%reset-simd-tier sb-ext:*init-hooks*)
+
+(defun %cpu-has-p (set)
+  ;; The SIMD packages may not exist, so the functions are found by name
+  ;; at run time, which is a full call the compiler cannot see through.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (and (find-package "SB-SIMD-INTERNALS")
+       (funcall (intern "INSTRUCTION-SET-AVAILABLE-P" "SB-SIMD-INTERNALS")
+                (funcall (intern "FIND-INSTRUCTION-SET" "SB-SIMD-INTERNALS")
+                         set))))
+
+(defun detect-simd-tier ()
+  (let ((off (sb-ext:posix-getenv "CONS_RE_NO_SIMD"))
+        (req (sb-ext:posix-getenv "CONS_RE_SIMD")))
+    (cond
+      ((and off (plusp (length off)))
+       (if (compiled-swar-p) :swar :scalar))
+      ((and req (plusp (length req)))
+       (cond
+         ((or (string-equal req "scalar") (string-equal req "none")) :scalar)
+         ((string-equal req "swar")   (if (compiled-swar-p) :swar :scalar))
+         ((string-equal req "avx2")   (if (and (compiled-avx2-p) (%cpu-has-p :avx2)) :avx2 :scalar))
+         ((string-equal req "avx512") (if (and (compiled-avx512-p) (%cpu-has-p :avx512bw)) :avx512 :scalar))
+         (t (error "Unknown CONS_RE_SIMD value: ~A" req))))
+      ((and (compiled-avx512-p) (%cpu-has-p :avx512bw)) :avx512)
+      ((and (compiled-avx2-p)   (%cpu-has-p :avx2))     :avx2)
+      ((compiled-swar-p) :swar)
+      (t :scalar))))
+
+(declaim (inline simd-tier regex-simd-width))
+(defun simd-tier ()
+  (or *regex-simd-backend*
+      *simd-tier*
+      (setf *simd-tier* (detect-simd-tier))))
+
+(defun regex-simd-width (element-bytes)
+  "Return how many ELEMENT-BYTES elements fit in one active tier word, or 0 for scalar."
+  (declare (type (integer 1 64) element-bytes))
+  (the (integer 0 64) (floor (tier-width (simd-tier)) element-bytes)))
+
+(defmacro define-tiered-dispatch (name lambda-list &key shuffle-only declarations doc)
+  (let ((tiers (compiled-tiers :shuffle-only shuffle-only))
+        (args (%lambda-list-call-args lambda-list)))
+    `(defun ,name ,lambda-list
+       ,@(when doc (list doc))
+       ,@declarations
+       (case (simd-tier)
+         ,@(loop for tier in tiers
+                 unless (eq tier :scalar)
+                   collect `(,tier (,(%tier-fn-name name tier) ,@args)))
+         (t (,(%tier-fn-name name :scalar) ,@args))))))
+
+;;; Per-tier backend primitives
+
+(defmacro %load-8/tier (tier sap index)
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw `(avx512bw:u8.64-sap-ref ,sap ,index)
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-sap-ref ,sap ,index)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   `(sb-sys:sap-ref-64 ,sap ,index))))
+
+(defmacro %broadcast-8/tier (tier byte)
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw `(avx512bw:u8.64-broadcast ,byte)
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-broadcast ,byte)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   (if (typep byte '(unsigned-byte 8))
+                 (ldb (byte 64 0) (* byte #x0101010101010101))
+                 `(ldb (byte 64 0)
+                       (* (the (unsigned-byte 8) ,byte) #x0101010101010101))))))
+
+(defmacro %mask-8=/tier (tier a b)
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw `(avx512bw:m8.64-value (avx512bw:u8.64-mask= ,a ,b))
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-movemask (avx2:u8.32= ,a ,b))
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   (let ((x (gensym "X")) (sub (gensym "SUB")))
+               `(let* ((,x (logxor ,a ,b))
+                       (,sub (ldb (byte 64 0)
+                                  (- (logior ,x #x8080808080808080)
+                                     #x0101010101010101))))
+                  (declare (type (unsigned-byte 64) ,x ,sub))
+                  (logandc2 #x8080808080808080 (logior ,sub ,x)))))))
+
+(defmacro %mask-range-8/tier (tier v lo-v span-v zero-v)
+  "Lane mask for ASCII range [LO, LO + SPAN] (on :SWAR requires LO + SPAN <= 127)."
   (declare (ignorable zero-v))
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:m8.64-value
-       (avx512bw:u8.64-mask<= (avx512bw:u8.64- ,v ,lo-v) ,span-v))
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-movemask
-       (avx2:u8.32= (avx2:u8.32-sat- (avx2:u8.32- ,v ,lo-v) ,span-v) ,zero-v))
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw
+             `(avx512bw:m8.64-value
+               (avx512bw:u8.64-mask<= (avx512bw:u8.64- ,v ,lo-v) ,span-v))
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-movemask
+               (avx2:u8.32= (avx2:u8.32-sat- (avx2:u8.32- ,v ,lo-v) ,span-v) ,zero-v))
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   (let ((val (gensym "V"))
+                   (x (gensym "X"))
+                   (hi1 (gensym "HI1"))
+                   (sub-lo (gensym "SUB-LO"))
+                   (sub-hi (gensym "SUB-HI")))
+               `(let* ((,val ,v)
+                       (,x (logior ,val #x8080808080808080))
+                       (,hi1 (ldb (byte 64 0)
+                                  (+ (ldb (byte 64 0) (+ ,lo-v ,span-v))
+                                     #x0101010101010101)))
+                       (,sub-lo (ldb (byte 64 0) (- ,x ,lo-v)))
+                       (,sub-hi (ldb (byte 64 0) (- ,x ,hi1))))
+                  (declare (type (unsigned-byte 64) ,val ,x ,hi1 ,sub-lo ,sub-hi))
+                  (logand #x8080808080808080
+                          (logandc2 ,sub-lo (logior ,sub-hi ,val))))))))
 
-(defmacro %and-8 (a b)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:u8.64-and ,a ,b)
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-and ,a ,b)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+(defmacro %and-8/tier (tier a b)
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw `(avx512bw:u8.64-and ,a ,b)
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-and ,a ,b)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   `(logand ,a ,b))))
 
-(defmacro %or-8 (a b)
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:u8.64-or ,a ,b)
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-or ,a ,b)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+(defmacro %or-8/tier (tier a b)
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw `(avx512bw:u8.64-or ,a ,b)
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-or ,a ,b)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   `(logior ,a ,b))))
 
-(defmacro %nonascii-mask-8 (v)
+(defmacro %nonascii-mask-8/tier (tier v)
   "Bitmask of lanes in V whose byte >= 128."
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:m8.64-value
-       (avx512bw:u8.64-mask>= ,v (avx512bw:u8.64-broadcast 128)))
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(avx2:u8.32-movemask ,v)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw
+             `(avx512bw:m8.64-value
+               (avx512bw:u8.64-mask>= ,v (avx512bw:u8.64-broadcast 128)))
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(avx2:u8.32-movemask ,v)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))
+    (:swar   `(logand ,v #x8080808080808080))))
 
-(defmacro %lut-nibble-and (vector low high nibble)
+(defmacro %lut-nibble-and/tier (tier vector low high nibble)
   "Per-lane bitwise AND of LOW[v & 0xF] and HIGH[(v >> 4) & 0xF]."
   (let ((v (gensym "VEC")))
-    (cond
-      ((simd-backend-p "avx512")
-       #+cons-re-avx512bw
-       `(let ((,v ,vector))
-          (avx512bw:u8.64-and
-           (avx512bw:u8.64-shuffle
-            ,low (avx512bw:u8.64-and ,v ,nibble))
-           (avx512bw:u8.64-shuffle
-            ,high (avx512bw:u8.64-and
-                   (avx512bw:u8.64!
-                    (avx512bw:u16.32-shiftr (avx512bw:u16.32! ,v) 4))
-                   ,nibble))))
-       #-cons-re-avx512bw
-       (error "AVX-512BW not available"))
-      ((simd-backend-p "avx2")
-       #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-       `(let ((,v ,vector))
-          (avx2:u8.32-and
-           (avx2:u8.32-shuffle ,low (avx2:u8.32-and ,v ,nibble))
-           (avx2:u8.32-shuffle
-            ,high (avx2:u8.32-and
-                   (avx2:u8.32!
-                    (avx2:u32.8-shiftr (avx2:u32.8! ,v) 4))
-                   ,nibble))))
-       #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-       (error "AVX2 not available"))
-      (t (error "Scalar backend")))))
+    (ecase tier
+      (:avx512 #+cons-re-avx512bw
+               `(let ((,v ,vector))
+                  (avx512bw:u8.64-and
+                   (avx512bw:u8.64-shuffle
+                    ,low (avx512bw:u8.64-and ,v ,nibble))
+                   (avx512bw:u8.64-shuffle
+                    ,high (avx512bw:u8.64-and
+                           (avx512bw:u8.64!
+                            (avx512bw:u16.32-shiftr (avx512bw:u16.32! ,v) 4))
+                           ,nibble))))
+               #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+      (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+               `(let ((,v ,vector))
+                  (avx2:u8.32-and
+                   (avx2:u8.32-shuffle ,low (avx2:u8.32-and ,v ,nibble))
+                   (avx2:u8.32-shuffle
+                    ,high (avx2:u8.32-and
+                           (avx2:u8.32!
+                            (avx2:u32.8-shiftr (avx2:u32.8! ,v) 4))
+                           ,nibble))))
+               #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+               (error "AVX2 not available: ~A" tier)))))
+
+(defmacro %nonzero-mask-8/tier (tier vec)
+  "Bitmask of lanes in byte vector VEC that are non-zero."
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw
+             `(avx512bw:m8.64-value
+               (avx512bw:u8.64-mask/= ,vec (avx512bw:u8.64-broadcast 0)))
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(logandc1
+               (avx2:u8.32-movemask (avx2:u8.32= ,vec (avx2:u8.32-broadcast 0)))
+               #xffffffff)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))))
+
+(defmacro %nonzero-mask-8*/tier (tier vec zero-v)
+  "Bitmask of lanes in byte vector VEC that are non-zero, using pre-broadcast ZERO-V."
+  (ecase tier
+    (:avx512 #+cons-re-avx512bw
+             `(avx512bw:m8.64-value
+               (avx512bw:u8.64-mask/= ,vec ,zero-v))
+             #-cons-re-avx512bw (error "AVX-512BW not available: ~A" tier))
+    (:avx2   #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             `(logandc1
+               (avx2:u8.32-movemask (avx2:u8.32= ,vec ,zero-v))
+               #xffffffff)
+             #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
+             (error "AVX2 not available: ~A" tier))))
+
+(defmacro %lut-mask/tier (tier vector low high nibble)
+  "Bitmask of lanes in VECTOR matching the nibble LUT (LOW, HIGH)."
+  `(%nonzero-mask-8/tier ,tier (%lut-nibble-and/tier ,tier ,vector ,low ,high ,nibble)))
+
+(defmacro %lut-mask*/tier (tier vector low high nibble zero-v)
+  "Bitmask of lanes in VECTOR matching nibble LUT (LOW, HIGH) with hoisted ZERO-V."
+  `(%nonzero-mask-8*/tier ,tier (%lut-nibble-and/tier ,tier ,vector ,low ,high ,nibble) ,zero-v))
+
+(defmacro %swar-msb-to-full-mask (msb)
+  "Expand each #x80 lane in MSB to #xFF and each #x00 lane to #x00 (zero multiplies)."
+  (let ((m (gensym "MSB")))
+    `(let ((,m ,msb))
+       (declare (type (unsigned-byte 64) ,m))
+       (logior ,m (ldb (byte 64 0) (- ,m (ash ,m -7)))))))
+
+(defmacro %swar-add-u8 (a b)
+  "Lane-wise (A + B) mod 256 across 8 byte lanes without inter-lane carry."
+  (let ((va (gensym "A")) (vb (gensym "B")))
+    `(let ((,va ,a) (,vb ,b))
+       (declare (type (unsigned-byte 64) ,va ,vb))
+       (logxor (ldb (byte 64 0)
+                    (+ (logand ,va #x7F7F7F7F7F7F7F7F)
+                       (logand ,vb #x7F7F7F7F7F7F7F7F)))
+               (logand (logxor ,va ,vb) #x8080808080808080)))))
+
+(defmacro %swar-utf8-syntax-ascii-mask (mode v delim-v)
+  "Return #x80-per-lane mask for pure-ASCII 8-byte word V matching UTF-8 syntax
+MODE (:WORD, :NOT-WORD, :SPACE, :NOT-SPACE), excluding DELIM-V."
+  (let ((val (gensym "V"))
+        (dm (gensym "DM")))
+    (ecase mode
+      ((:word :not-word)
+       (let ((folded (gensym "FOLD"))
+             (wm (gensym "WM")))
+         `(let* ((,val ,v)
+                 (,folded (logior ,val #x2020202020202020))
+                 (,wm (logior (%mask-range-8/tier :swar ,folded
+                                                  #x6161616161616161
+                                                  #x1919191919191919 0)
+                              (%mask-range-8/tier :swar ,val
+                                                  #x3030303030303030
+                                                  #x0909090909090909 0)
+                              (%mask-8=/tier :swar ,val #x5F5F5F5F5F5F5F5F)))
+                 (,dm (%mask-8=/tier :swar ,val ,delim-v)))
+            (declare (type (unsigned-byte 64) ,val ,folded ,wm ,dm))
+            ,(if (eq mode :word)
+                 `(logandc2 ,wm ,dm)
+                 `(logandc2 (logxor ,wm #x8080808080808080) ,dm)))))
+      ((:space :not-space)
+       (let ((sm (gensym "SM")))
+         `(let* ((,val ,v)
+                 (,sm (logior (%mask-range-8/tier :swar ,val
+                                                  #x0909090909090909
+                                                  #x0404040404040404 0)
+                              (%mask-8=/tier :swar ,val #x2020202020202020)))
+                 (,dm (%mask-8=/tier :swar ,val ,delim-v)))
+            (declare (type (unsigned-byte 64) ,val ,sm ,dm))
+            ,(if (eq mode :space)
+                 `(logandc2 ,sm ,dm)
+                 `(logandc2 (logxor ,sm #x8080808080808080) ,dm))))))))
+
+(defmacro %cr-match-mask/tier (tier kind v lo0-v span0-v lo1-v span1-v t0 t1 delim-v
+                               low high nibble zero-v)
+  "Return the tier lane mask of bytes in vector/word V belonging to CHARSET-RUN KIND."
+  (let ((wmask (tier-all-lanes-mask tier)))
+    (ecase kind
+      (:range
+       `(%mask-range-8/tier ,tier ,v ,lo0-v ,span0-v ,zero-v))
+      (:range2
+       `(logior (%mask-range-8/tier ,tier ,v ,lo0-v ,span0-v ,zero-v)
+                (%mask-range-8/tier ,tier ,v ,lo1-v ,span1-v ,zero-v)))
+      (:pos-lut
+       `(%lut-mask/tier ,tier ,v ,low ,high ,nibble))
+      (:neg-bytes2
+       `(logxor (logior (%mask-8=/tier ,tier ,v ,t0) (%mask-8=/tier ,tier ,v ,t1)) ,wmask))
+      (:neg-range
+       `(logxor (logior (%mask-range-8/tier ,tier ,v ,lo0-v ,span0-v ,zero-v)
+                        (%mask-8=/tier ,tier ,v ,delim-v))
+                ,wmask))
+      (:neg-lut
+       `(logxor (%lut-mask/tier ,tier ,v ,low ,high ,nibble) ,wmask)))))
+
+;;; Compatibility wrappers delegating to the active tier at macro-expansion time
+
+(defmacro %load-8 (sap index)
+  `(%load-8/tier ,(simd-tier) ,sap ,index))
+
+(defmacro %broadcast-8 (byte)
+  `(%broadcast-8/tier ,(simd-tier) ,byte))
+
+(defmacro %mask-8= (a b)
+  `(%mask-8=/tier ,(simd-tier) ,a ,b))
+
+(defmacro %mask-range-8 (v lo-v span-v zero-v)
+  `(%mask-range-8/tier ,(simd-tier) ,v ,lo-v ,span-v ,zero-v))
+
+(defmacro %and-8 (a b)
+  `(%and-8/tier ,(simd-tier) ,a ,b))
+
+(defmacro %or-8 (a b)
+  `(%or-8/tier ,(simd-tier) ,a ,b))
+
+(defmacro %nonascii-mask-8 (v)
+  `(%nonascii-mask-8/tier ,(simd-tier) ,v))
+
+(defmacro %lut-nibble-and (vector low high nibble)
+  `(%lut-nibble-and/tier ,(simd-tier) ,vector ,low ,high ,nibble))
 
 (defmacro %nonzero-mask-8 (vec)
-  "Bitmask of lanes in byte vector VEC that are non-zero."
-  (cond
-    ((simd-backend-p "avx512")
-     #+cons-re-avx512bw
-     `(avx512bw:m8.64-value
-       (avx512bw:u8.64-mask/= ,vec (avx512bw:u8.64-broadcast 0)))
-     #-cons-re-avx512bw
-     (error "AVX-512BW not available"))
-    ((simd-backend-p "avx2")
-     #+#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     `(logandc1
-       (avx2:u8.32-movemask (avx2:u8.32= ,vec (avx2:u8.32-broadcast 0)))
-       #xffffffff)
-     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-     (error "AVX2 not available"))
-    (t (error "Scalar backend"))))
+  `(%nonzero-mask-8/tier ,(simd-tier) ,vec))
 
 (defmacro %lut-mask (vector low high nibble)
-  "Bitmask of lanes in VECTOR matching the nibble LUT (LOW, HIGH)."
-  `(%nonzero-mask-8 (%lut-nibble-and ,vector ,low ,high ,nibble)))
+  `(%lut-mask/tier ,(simd-tier) ,vector ,low ,high ,nibble))
+
+(defmacro %cr-match-mask (kind v lo0-v span0-v lo1-v span1-v t0 t1 delim-v
+                          low high nibble zero-v)
+  `(%cr-match-mask/tier ,(simd-tier) ,kind ,v ,lo0-v ,span0-v ,lo1-v ,span1-v
+                        ,t0 ,t1 ,delim-v ,low ,high ,nibble ,zero-v))
 
 ;;; Zero-copy SAP search kernels
 ;;
@@ -238,13 +434,15 @@
   (defun %kernel-first-hit (spec base)
     "The code that returns the first place of MASK, counted from the place BASE,
 that is a hit.  Else it goes on."
-    (let ((test (getf spec :test)))
+    (let ((test (getf spec :test))
+          (shift (or (getf spec :shift) 0)))
       (if (getf spec :exact)
           `(when (plusp mask)
-             (return-from kernel (+ ,base (the (mod 64) (ftzcnt mask)))))
+             (return-from kernel (+ ,base (ash (the (mod 64) (ftzcnt mask))
+                                               ,(- shift)))))
           `(loop while (plusp mask)
                  do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                           (index (+ ,base bit)))
+                           (index (+ ,base (ash bit ,(- shift)))))
                       (declare (type (mod 64) bit)
                                (type fixnum index))
                       (when ,test (return-from kernel index))
@@ -253,14 +451,16 @@ that is a hit.  Else it goes on."
   (defun %kernel-last-hit (spec base)
     "The code that returns the last place of MASK, counted from the place BASE,
 that is a hit.  Else it goes on."
-    (let ((test (getf spec :test)))
+    (let ((test (getf spec :test))
+          (shift (or (getf spec :shift) 0)))
       (if (getf spec :exact)
           `(when (plusp mask)
              (return-from kernel
-               (+ ,base (the (mod 64) (1- (integer-length mask))))))
+               (+ ,base (ash (the (mod 64) (1- (integer-length mask)))
+                             ,(- shift)))))
           `(loop while (plusp mask)
                  do (let* ((bit (the (mod 64) (1- (integer-length mask))))
-                           (index (+ ,base bit)))
+                           (index (+ ,base (ash bit ,(- shift)))))
                       (declare (type (mod 64) bit)
                                (type fixnum index))
                       (when ,test (return-from kernel index))
@@ -269,11 +469,13 @@ that is a hit.  Else it goes on."
 
   (defun %kernel-short-first-hit (spec)
     "The code for MASK of a range shorter than a vector, going forward."
-    (let ((test (getf spec :test)))
+    (let ((test (getf spec :test))
+          (shift (or (getf spec :shift) 0)))
       (if (getf spec :exact)
           (%kernel-first-hit spec 'i)
           `(loop while (plusp mask)
-                 do (let ((index (+ i (the (mod 64) (ftzcnt mask)))))
+                 do (let ((index (+ i (ash (the (mod 64) (ftzcnt mask))
+                                           ,(- shift)))))
                       (declare (type fixnum index))
                       (when ,test (return-from kernel index))
                       (setf mask
@@ -281,10 +483,11 @@ that is a hit.  Else it goes on."
 
   (defun %kernel-short-last-hit (spec)
     "The code for MASK of a range shorter than a vector, going backward."
-    (let ((test (getf spec :test)))
+    (let ((test (getf spec :test))
+          (shift (or (getf spec :shift) 0)))
       `(loop while (plusp mask)
-             do (let* ((bit (1- (integer-length mask)))
-                       (index (+ i bit)))
+             do (let* ((bit (the (mod 64) (1- (integer-length mask))))
+                       (index (+ i (ash bit ,(- shift)))))
                   (declare (type (mod 64) bit)
                            (type fixnum index))
                   ,(if (getf spec :exact)
@@ -312,9 +515,31 @@ the places outside it are dropped."
   (defun %kernel-forward-vectors (spec)
     "The code that reads the range in vectors, going forward.  The last one
 overlaps the one before it, if the range is not a whole number of vectors."
-    (let ((mask (getf spec :mask))
-          (width (getf spec :width)))
+    (let* ((mask (getf spec :mask))
+           (width (getf spec :width))
+           (shift (or (getf spec :shift) 0))
+           (raw-unroll (or (getf spec :unroll) 1))
+           (unroll (if (and (= raw-unroll 2) (eq (getf spec :tier) :avx512))
+                       1
+                       raw-unroll)))
       `(progn
+         ,@(when (= unroll 2)
+             (let ((m0 (gensym "M0"))
+                   (m1 (gensym "M1")))
+               `((loop while (<= (+ i ,(* 2 width)) end)
+                       do (let ((,m0 ,mask)
+                                (,m1 (let ((i (+ i ,width)))
+                                       (declare (type fixnum i))
+                                       ,mask)))
+                            (declare (type (unsigned-byte 64) ,m0 ,m1))
+                            (when (plusp (logior ,m0 ,m1))
+                              (let ((mask ,m0))
+                                (declare (type (unsigned-byte 64) mask))
+                                ,(%kernel-first-hit spec 'i))
+                              (let ((mask ,m1))
+                                (declare (type (unsigned-byte 64) mask))
+                                ,(%kernel-first-hit spec `(+ i ,width)))))
+                          (incf i ,(* 2 width))))))
          (loop while (<= (+ i ,width) end)
                do (let ((mask ,mask))
                     (declare (type (unsigned-byte 64) mask))
@@ -326,9 +551,12 @@ overlaps the one before it, if the range is not a whole number of vectors."
            (let* ((base-i i)
                   (tail-i (- end ,width))
                   (skip (- base-i tail-i))
+                  (rshift ,(if (zerop shift)
+                               `(the (integer -63 0) (- (the (mod 64) skip)))
+                               `(the (integer -56 0) (- (ash (the (mod 8) skip) ,shift)))))
                   (mask (let ((i tail-i))
                           (declare (type fixnum i))
-                          (ash (the (unsigned-byte 64) ,mask) (- skip)))))
+                          (ash (the (unsigned-byte 64) ,mask) rshift))))
              (declare (type fixnum base-i tail-i skip)
                       (type (unsigned-byte 64) mask))
              ,(%kernel-first-hit spec 'base-i))
@@ -336,19 +564,21 @@ overlaps the one before it, if the range is not a whole number of vectors."
 
   (defun %kernel-forward-short (spec)
     "The code that reads a range shorter than a vector as one, going forward."
-    `(when (and (< start end) ,(%kernel-one-page spec 'start))
-       (let ((mask (logand (the (unsigned-byte 64) ,(getf spec :mask))
-                           (1- (ash 1 (the (mod 64)
-                                           (- end start)))))))
-         (declare (type (unsigned-byte 64) mask))
-         ,(%kernel-short-first-hit spec)
-         (return-from kernel -1))))
+    (let ((shift (or (getf spec :shift) 0)))
+      `(when (and (< start end) ,(%kernel-one-page spec 'start))
+         (let ((mask (logand (the (unsigned-byte 64) ,(getf spec :mask))
+                             (1- (ash 1 (the (mod 64)
+                                             (ash (- end start) ,shift)))))))
+           (declare (type (unsigned-byte 64) mask))
+           ,(%kernel-short-first-hit spec)
+           (return-from kernel -1)))))
 
   (defun %kernel-backward-vectors (spec)
     "The code that reads the range in vectors, going backward.  The last one
 may be a part of a vector."
     (let ((mask (getf spec :mask))
-          (width (getf spec :width)))
+          (width (getf spec :width))
+          (shift (or (getf spec :shift) 0)))
       (declare (type (integer 0 64) width))
       `(progn
          (loop while (>= (- limit ,width) start)
@@ -360,25 +590,27 @@ may be a part of a vector."
                     (setf limit i)))
          (when (> limit start)
            (let* ((keep (- limit start))
-                  (valid (1- (the (unsigned-byte 64) (ash 1 keep))))
+                  (valid (1- (the (unsigned-byte 64)
+                                  (ash 1 (ash keep ,shift)))))
                   (mask (let ((i start))
                           (declare (type fixnum i))
                           (logand (the (unsigned-byte 64) ,mask) valid))))
-             (declare (type (integer 1 ,(max 2 width)) keep)
+             (declare (type (integer 1 ,(max 2 (1- width))) keep)
                       (type (unsigned-byte 64) valid mask))
              ,(%kernel-last-hit spec 'start))
            (return-from kernel -1)))))
 
   (defun %kernel-backward-short (spec)
     "The code that reads a range shorter than a vector as one, going backward."
-    (let ((width (getf spec :width)))
+    (let ((width (getf spec :width))
+          (shift (or (getf spec :shift) 0)))
       `(when (and (< start end)
                   ,(%kernel-one-page spec `(- end ,width)))
          (let* ((i (- end ,width))
                 (mask (logandc2
                        (the (unsigned-byte 64) ,(getf spec :mask))
                        (1- (ash 1 (the (mod 64)
-                                       (- start i)))))))
+                                       (ash (- start i) ,shift)))))))
            (declare (type fixnum i)
                     (type (unsigned-byte 64) mask))
            ,(%kernel-short-last-hit spec)
@@ -388,14 +620,22 @@ may be a part of a vector."
     "The code for the vectors: LOOP-FORM if the range is as long as one, else
 SHORT-FORM.  Both are in the code that makes the vectors that SPEC says.  There
 is none if the kernel is scalar."
-    (let ((width (getf spec :width)))
+    (let ((width (getf spec :width))
+          (tier (getf spec :tier)))
       (declare (type (integer 0 64) width))
       (flet ((prepared (form)
                (let ((inner `(let* (,@(getf spec :prepare)) ,form))
                      (pinned (getf spec :pinned)))
-                 (if pinned
-                     `(sb-sys:with-pinned-objects ,pinned ,inner)
-                     inner))))
+                 `(macrolet ((k-load-8 (s idx) `(%load-8/tier ,',tier ,s ,idx))
+                             (k-broadcast-8 (b) `(%broadcast-8/tier ,',tier ,b))
+                             (k-mask-8= (a b) `(%mask-8=/tier ,',tier ,a ,b))
+                             (k-or-8 (a b) `(%or-8/tier ,',tier ,a ,b))
+                             (k-nonascii-mask-8 (v) `(%nonascii-mask-8/tier ,',tier ,v))
+                             (k-lut-mask (v lo hi nib) `(%lut-mask/tier ,',tier ,v ,lo ,hi ,nib))
+                             (k-lut-mask* (v lo hi nib z) `(%lut-mask*/tier ,',tier ,v ,lo ,hi ,nib ,z)))
+                    ,(if pinned
+                         `(sb-sys:with-pinned-objects ,pinned ,inner)
+                         inner)))))
         (if (zerop width)
             '()
             `((if (>= (- end start) ,width)
@@ -442,71 +682,95 @@ is none if the kernel is scalar."
                 -1))))))
 
 (defmacro define-sap-kernel (name parameters &rest options)
-  "Define NAME-forward and NAME-backward over (SAP START END . PARAMETERS).
+  "Define NAME-forward and NAME-backward over (SAP START END . PARAMETERS)
+for all compiled tiers, plus runtime dispatchers.
 
-The option :reach is how far past a place the mask reads, less one vector."
+The option :reach is how far past a place the mask reads, less one vector.
+The option :shuffle-only restricts vector tiers to those with byte shuffle."
   (declare (type symbol name))
-  (let ((spec (list* :width (regex-simd-width 1) options)))
+  (let* ((shuffle-only (getf options :shuffle-only))
+         (tiers (compiled-tiers :shuffle-only shuffle-only))
+         (fwd-name (intern (concatenate 'string (string name) "-FORWARD")))
+         (bwd-name (intern (concatenate 'string (string name) "-BACKWARD"))))
     `(progn
-       ,(%kernel-definition
-         (intern (concatenate 'string (string name) "-FORWARD"))
-         parameters spec (%kernel-forward-body spec))
-       ,(%kernel-definition
-         (intern (concatenate 'string (string name) "-BACKWARD"))
-         parameters spec (%kernel-backward-body spec)))))
+       ,@(loop for tier in tiers
+               for spec = (list* :tier tier
+                                 :width (tier-width tier)
+                                 :shift (tier-lane-shift tier)
+                                 options)
+               collect (%kernel-definition
+                        (%tier-fn-name fwd-name tier)
+                        parameters spec (%kernel-forward-body spec))
+               collect (%kernel-definition
+                        (%tier-fn-name bwd-name tier)
+                        parameters spec (%kernel-backward-body spec)))
+       (define-tiered-dispatch ,fwd-name (sap start end ,@parameters)
+         :shuffle-only ,shuffle-only
+         :declarations ((declare (type sb-sys:system-area-pointer sap)
+                                 (type fixnum start end)
+                                 ,@(getf options :declarations))))
+       (define-tiered-dispatch ,bwd-name (sap start end ,@parameters)
+         :shuffle-only ,shuffle-only
+         :declarations ((declare (type sb-sys:system-area-pointer sap)
+                                 (type fixnum start end)
+                                 ,@(getf options :declarations)))))))
 
 (define-sap-kernel simd-find-u8-sap (byte)
   :exact t
   :declarations ((type (unsigned-byte 8) byte))
-  :prepare ((target (%broadcast-8 byte)))
-  :mask (%mask-8= (%load-8 sap i) target)
+  :prepare ((target (k-broadcast-8 byte)))
+  :mask (k-mask-8= (k-load-8 sap i) target)
   :test (= (sb-sys:sap-ref-8 sap index) byte))
 
 (define-sap-kernel simd-find-bytes2-u8-sap (b0 b1)
   :exact t
   :declarations ((type (unsigned-byte 8) b0 b1))
-  :prepare ((t0 (%broadcast-8 b0))
-            (t1 (%broadcast-8 b1)))
-  :mask (let ((v (%load-8 sap i)))
-          (logior (%mask-8= v t0) (%mask-8= v t1)))
+  :prepare ((t0 (k-broadcast-8 b0))
+            (t1 (k-broadcast-8 b1)))
+  :mask (let ((v (k-load-8 sap i)))
+          (logior (k-mask-8= v t0) (k-mask-8= v t1)))
   :test (let ((c (sb-sys:sap-ref-8 sap index)))
           (or (= c b0) (= c b1))))
 
 (define-sap-kernel simd-find-bytes4-u8-sap (b0 b1 b2 b3)
   :exact t
   :declarations ((type (unsigned-byte 8) b0 b1 b2 b3))
-  :prepare ((t0 (%broadcast-8 b0))
-            (t1 (%broadcast-8 b1))
-            (t2 (%broadcast-8 b2))
-            (t3 (%broadcast-8 b3)))
-  :mask (let ((v (%load-8 sap i)))
-          (logior (%mask-8= v t0) (%mask-8= v t1) (%mask-8= v t2) (%mask-8= v t3)))
+  :prepare ((t0 (k-broadcast-8 b0))
+            (t1 (k-broadcast-8 b1))
+            (t2 (k-broadcast-8 b2))
+            (t3 (k-broadcast-8 b3)))
+  :mask (let ((v (k-load-8 sap i)))
+          (logior (k-mask-8= v t0) (k-mask-8= v t1) (k-mask-8= v t2) (k-mask-8= v t3)))
   :test (let ((c (sb-sys:sap-ref-8 sap index)))
           (or (= c b0) (= c b1) (= c b2) (= c b3))))
 
 (define-sap-kernel simd-find-ascii-lut-sap (wide)
+  :shuffle-only t
   :exact t
   :declarations ((type (simple-array (unsigned-byte 8) (128)) wide))
   :pinned (wide)
   :prepare ((tables (sb-sys:vector-sap wide))
-            (low (%load-8 tables 0))
-            (high (%load-8 tables 64))
-            (nibble (%broadcast-8 15)))
-  :mask (%lut-mask (%load-8 sap i) low high nibble)
+            (low (k-load-8 tables 0))
+            (high (k-load-8 tables 64))
+            (nibble (k-broadcast-8 15))
+            (zero (k-broadcast-8 0)))
+  :mask (k-lut-mask* (k-load-8 sap i) low high nibble zero)
   :test (let ((c (sb-sys:sap-ref-8 sap index)))
           (logtest (aref wide (logand c 15))
                    (aref wide (+ 64 (logand (ash c -4) 15))))))
 
 (define-sap-kernel simd-find-ascii-lut-or-nonascii-sap (wide)
+  :shuffle-only t
   :exact t
   :declarations ((type (simple-array (unsigned-byte 8) (128)) wide))
   :pinned (wide)
   :prepare ((tables (sb-sys:vector-sap wide))
-            (low (%load-8 tables 0))
-            (high (%load-8 tables 64))
-            (nibble (%broadcast-8 15)))
-  :mask (let ((v (%load-8 sap i)))
-          (logior (%lut-mask v low high nibble) (%nonascii-mask-8 v)))
+            (low (k-load-8 tables 0))
+            (high (k-load-8 tables 64))
+            (nibble (k-broadcast-8 15))
+            (zero (k-broadcast-8 0)))
+  :mask (let ((v (k-load-8 sap i)))
+          (logior (k-lut-mask* v low high nibble zero) (k-nonascii-mask-8 v)))
   :test (let ((c (sb-sys:sap-ref-8 sap index)))
           (or (>= c 128)
               (logtest (aref wide (logand c 15))
@@ -518,42 +782,112 @@ The option :reach is how far past a place the mask reads, less one vector."
            (type ub8-vector literal)
            (type fixnum index)
            (optimize (speed 3) (safety 0)))
-  (loop for k of-type fixnum below (length literal)
-        for c of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap (+ index k))
-        for folded of-type (unsigned-byte 8) = (if (and case-fold (<= 65 c 90)) (+ c 32) c)
-        always (= folded (aref literal k))))
+  (let ((len (length literal)))
+    (declare (type fixnum len))
+    (cond
+      (case-fold
+       (loop for k of-type fixnum below len
+             for c of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap (+ index k))
+             for folded of-type (unsigned-byte 8) = (if (<= 65 c 90) (+ c 32) c)
+             always (= folded (aref literal k))))
+      ((< len 4)
+       (loop for k of-type fixnum below len
+             always (= (sb-sys:sap-ref-8 sap (+ index k)) (aref literal k))))
+      (t
+       (sb-sys:with-pinned-objects (literal)
+         (let ((lsap (sb-sys:vector-sap literal))
+               (k 0))
+           (declare (type fixnum k))
+           (loop while (<= (+ k 8) len)
+                 do (unless (= (sb-sys:sap-ref-64 sap (+ index k))
+                               (sb-sys:sap-ref-64 lsap k))
+                      (return-from literal-at-sap nil))
+                    (incf k 8))
+           (when (<= (+ k 4) len)
+             (unless (= (sb-sys:sap-ref-32 sap (+ index k))
+                        (sb-sys:sap-ref-32 lsap k))
+               (return-from literal-at-sap nil))
+             (incf k 4))
+           (loop while (< k len)
+                 do (unless (= (sb-sys:sap-ref-8 sap (+ index k))
+                               (sb-sys:sap-ref-8 lsap k))
+                      (return-from literal-at-sap nil))
+                    (incf k))
+           t))))))
 
 ;; Caller passes END = (+ (- chunk-end (length literal)) 1).
 ;; Because rare-a, rare-b <= (1- (length literal)), (+ i rare-b width) <= chunk-end,
 ;; preventing over-read past the end of an mmap'd page.
-(define-sap-kernel simd-find-literal-sap (literal rare-a rare-b case-fold)
+(define-sap-kernel %simd-find-literal-exact-sap (literal rare-a rare-b)
+  :unroll 2
   :reach (max rare-a rare-b)
   :declarations ((type ub8-vector literal)
                  (type fixnum rare-a rare-b))
   :prepare ((byte-a (aref literal rare-a))
             (byte-b (aref literal rare-b))
-            (target-a (%broadcast-8 byte-a))
-            (target-b (%broadcast-8 byte-b))
-            (case-a (%broadcast-8 (if (and case-fold (<= 97 byte-a 122)) 32 0)))
-            (case-b (%broadcast-8 (if (and case-fold (<= 97 byte-b 122)) 32 0))))
-  :mask (logand (%mask-8= (%or-8 (%load-8 sap (+ i rare-a)) case-a) target-a)
-                (%mask-8= (%or-8 (%load-8 sap (+ i rare-b)) case-b) target-b))
-  :test (literal-at-sap sap index literal case-fold))
+            (target-a (k-broadcast-8 byte-a))
+            (target-b (k-broadcast-8 byte-b)))
+  :mask (logand (k-mask-8= (k-load-8 sap (+ i rare-a)) target-a)
+                (k-mask-8= (k-load-8 sap (+ i rare-b)) target-b))
+  :test (literal-at-sap sap index literal nil))
+
+(define-sap-kernel %simd-find-literal-fold-sap (literal rare-a rare-b)
+  :unroll 2
+  :reach (max rare-a rare-b)
+  :declarations ((type ub8-vector literal)
+                 (type fixnum rare-a rare-b))
+  :prepare ((byte-a (aref literal rare-a))
+            (byte-b (aref literal rare-b))
+            (target-a (k-broadcast-8 byte-a))
+            (target-b (k-broadcast-8 byte-b))
+            (case-a (k-broadcast-8 (if (<= 97 byte-a 122) 32 0)))
+            (case-b (k-broadcast-8 (if (<= 97 byte-b 122) 32 0))))
+  :mask (logand (k-mask-8= (k-or-8 (k-load-8 sap (+ i rare-a)) case-a) target-a)
+                (k-mask-8= (k-or-8 (k-load-8 sap (+ i rare-b)) case-b) target-b))
+  :test (literal-at-sap sap index literal t))
+
+(declaim (inline simd-find-literal-sap-forward simd-find-literal-sap-backward))
+(declaim (ftype (function * (values fixnum &optional))
+                simd-find-literal-sap-forward simd-find-literal-sap-backward))
+(defun simd-find-literal-sap-forward (sap start end literal rare-a rare-b case-fold)
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum start end rare-a rare-b)
+           (type ub8-vector literal)
+           (optimize (speed 3) (safety 0)))
+  (if case-fold
+      (%simd-find-literal-fold-sap-forward sap start end literal rare-a rare-b)
+      (%simd-find-literal-exact-sap-forward sap start end literal rare-a rare-b)))
+
+(defun simd-find-literal-sap-backward (sap start end literal rare-a rare-b case-fold)
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum start end rare-a rare-b)
+           (type ub8-vector literal)
+           (optimize (speed 3) (safety 0)))
+  (if case-fold
+      (%simd-find-literal-fold-sap-backward sap start end literal rare-a rare-b)
+      (%simd-find-literal-exact-sap-backward sap start end literal rare-a rare-b)))
 
 ;;; Teddy multi-literal SAP scanner for :alt prefilter
 
 (declaim (inline teddy-match-at-sap))
-(defun teddy-match-at-sap (sap index literals stop case-fold)
+(defun teddy-match-at-sap (sap index literals stop case-fold &optional by-first)
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum index stop)
            (type simple-vector literals)
+           (type (or null simple-vector) by-first)
            (optimize (speed 3) (safety 0)))
-  (loop with avail of-type fixnum = (- stop index)
-        for k of-type fixnum below (length literals)
-        for lit of-type ub8-vector = (svref literals k)
-        for n of-type fixnum = (length lit)
-        thereis (and (<= n avail)
-                     (literal-at-sap sap index lit case-fold))))
+  (let ((cands (if by-first
+                   (the simple-vector
+                        (svref by-first (sb-sys:sap-ref-8 sap index)))
+                   literals))
+        (avail (- stop index)))
+    (declare (type simple-vector cands)
+             (type fixnum avail))
+    (loop for k of-type fixnum below (length cands)
+          for lit of-type ub8-vector = (svref cands k)
+          for n of-type fixnum = (length lit)
+          thereis (and (<= n avail)
+                       (literal-at-sap sap index lit case-fold)))))
 
 (declaim (inline teddy-first-byte-p))
 (defun teddy-first-byte-p (wide0 byte)
@@ -564,139 +898,179 @@ The option :reach is how far past a place the mask reads, less one vector."
                 (aref wide0 (+ 64 (ash byte -4))))))
 
 ;; The vector part of the forward search is written by the functions below,
-;; when the search is compiled, so that there is none in a build without
-;; vectors.  A literal begins where the first byte matches the nibble tables
-;; WIDE0, and, if there is a table WIDE1 and the literals are two bytes or
-;; longer, where the second byte matches WIDE1.  Each vector gives a mask of
-;; the places that may hold a literal, and each of them is tried.
+;; when the search is compiled, for each shuffle-capable tier.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %teddy-hits ()
-    "The code that tries each place of MASK, from the lowest, and returns the
-first one where a literal is."
-    '(loop while (plusp mask)
-           do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                     (idx (+ i bit)))
+  (defun %teddy-hits (fn-name base mask-var)
+    "The code that tries each place of MASK-VAR, from the lowest, and returns
+the first one where a literal is."
+    `(loop while (plusp ,mask-var)
+           do (let* ((bit (the (mod 64) (ftzcnt ,mask-var)))
+                     (idx (+ ,base bit)))
                 (declare (type (mod 64) bit)
                          (type fixnum idx))
-                (when (teddy-match-at-sap sap idx literals stop case-fold)
-                  (return-from simd-find-teddy-sap-forward idx))
-                (setf mask (logand mask (1- mask))))))
+                (when (teddy-match-at-sap sap idx literals stop case-fold by-first)
+                  (return-from ,fn-name idx))
+                (setf ,mask-var (logand ,mask-var (1- ,mask-var))))))
 
-  (defun %teddy-pair-bindings (at)
-    "The bindings of the masks M0 and M1 of the vectors at AT and after it."
-    `((m0 (%lut-nibble-and (%load-8 sap ,at) lo0 hi0 nibble))
-      (m1 (%lut-nibble-and (%load-8 sap (1+ ,at)) lo1 hi1 nibble))))
+  (defun %teddy-triple-mask (tier at)
+    `(let* ((m0 (%lut-nibble-and/tier ,tier (%load-8/tier ,tier sap ,at) lo0 hi0 nibble))
+            (m1 (%lut-nibble-and/tier ,tier (%load-8/tier ,tier sap (+ ,at 1)) lo1 hi1 nibble))
+            (m2 (%lut-nibble-and/tier ,tier (%load-8/tier ,tier sap (+ ,at 2)) lo2 hi2 nibble)))
+       (%nonzero-mask-8*/tier ,tier (%and-8/tier ,tier (%and-8/tier ,tier m0 m1) m2) zero-v)))
 
-  (defun %teddy-pair-loop (width)
-    "The code that reads whole vectors, with the tables of two bytes."
-    `(loop while (<= (+ i ,width) vec-limit)
-           do (let* (,@(%teddy-pair-bindings 'i)
-                     (mask (%nonzero-mask-8 (%and-8 m0 m1))))
-                (declare (type (unsigned-byte 64) mask))
-                ,(%teddy-hits))
-              (incf i ,width)))
+  (defun %teddy-pair-mask (tier at)
+    `(let* ((m0 (%lut-nibble-and/tier ,tier (%load-8/tier ,tier sap ,at) lo0 hi0 nibble))
+            (m1 (%lut-nibble-and/tier ,tier (%load-8/tier ,tier sap (+ ,at 1)) lo1 hi1 nibble)))
+       (%nonzero-mask-8*/tier ,tier (%and-8/tier ,tier m0 m1) zero-v)))
 
-  (defun %teddy-pair-tail (width)
-    "The code that reads the last vector, which overlaps the one before."
-    `(when (and (< i vec-limit) (>= (- vec-limit start) ,width))
-       (let* ((tail-i (- vec-limit ,width))
-              (skip (- i tail-i))
-              ,@(%teddy-pair-bindings 'tail-i)
-              (mask (ash (%nonzero-mask-8 (%and-8 m0 m1))
-                         (- skip))))
-         (declare (type fixnum tail-i skip)
-                  (type (unsigned-byte 64) mask))
-         ,(%teddy-hits)
-         (setf i vec-limit))))
+  (defun %teddy-unrolled-loops (fn-name width limit-var mask-fn)
+    (let ((m0 (gensym "M0"))
+          (m1 (gensym "M1")))
+      `((loop while (<= (+ i ,(* 2 width)) ,limit-var)
+              do (let ((,m0 ,(funcall mask-fn 'i))
+                       (,m1 ,(funcall mask-fn `(+ i ,width))))
+                   (declare (type (unsigned-byte 64) ,m0 ,m1))
+                   (when (plusp (logior ,m0 ,m1))
+                     ,(%teddy-hits fn-name 'i m0)
+                     ,(%teddy-hits fn-name `(+ i ,width) m1)))
+                 (incf i ,(* 2 width)))
+        (loop while (<= (+ i ,width) ,limit-var)
+              do (let ((mask ,(funcall mask-fn 'i)))
+                   (declare (type (unsigned-byte 64) mask))
+                   ,(%teddy-hits fn-name 'i 'mask))
+                 (incf i ,width))
+        (when (and (< i ,limit-var) (>= (- ,limit-var start) ,width))
+          (let* ((tail-i (- ,limit-var ,width))
+                 (skip (- i tail-i))
+                 (mask (ash (the (unsigned-byte 64) ,(funcall mask-fn 'tail-i))
+                            (- skip))))
+            (declare (type fixnum tail-i skip)
+                     (type (unsigned-byte 64) mask))
+            ,(%teddy-hits fn-name 'i 'mask)
+            (setf i ,limit-var))))))
 
-  (defun %teddy-pair-search (width)
-    "The code for literals of two bytes or more, with tables for two bytes."
+  (defun %teddy-triple-search (tier fn-name width)
+    `(sb-sys:with-pinned-objects (wide0 wide1 wide2)
+       (let* ((t0 (sb-sys:vector-sap wide0))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
+              (t1 (sb-sys:vector-sap wide1))
+              (lo1 (%load-8/tier ,tier t1 0))
+              (hi1 (%load-8/tier ,tier t1 64))
+              (t2 (sb-sys:vector-sap wide2))
+              (lo2 (%load-8/tier ,tier t2 0))
+              (hi2 (%load-8/tier ,tier t2 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0))
+              (vec-limit (min limit (- stop 2))))
+         (declare (type fixnum vec-limit))
+         ,@(%teddy-unrolled-loops
+            fn-name width 'vec-limit
+            (lambda (at) (%teddy-triple-mask tier at))))))
+
+  (defun %teddy-pair-search (tier fn-name width)
     `(sb-sys:with-pinned-objects (wide0 wide1)
        (let* ((t0 (sb-sys:vector-sap wide0))
-              (lo0 (%load-8 t0 0))
-              (hi0 (%load-8 t0 64))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
               (t1 (sb-sys:vector-sap wide1))
-              (lo1 (%load-8 t1 0))
-              (hi1 (%load-8 t1 64))
-              (nibble (%broadcast-8 15))
+              (lo1 (%load-8/tier ,tier t1 0))
+              (hi1 (%load-8/tier ,tier t1 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0))
               (vec-limit (min limit (- stop 1))))
          (declare (type fixnum vec-limit))
-         ,(%teddy-pair-loop width)
-         ,(%teddy-pair-tail width))))
+         ,@(%teddy-unrolled-loops
+            fn-name width 'vec-limit
+            (lambda (at) (%teddy-pair-mask tier at))))))
 
-  (defun %teddy-single-loop (width)
-    "The code that reads whole vectors, with the table of the first byte."
-    `(loop while (<= (+ i ,width) limit)
-           do (let ((mask (%lut-mask (%load-8 sap i) lo0 hi0 nibble)))
-                (declare (type (unsigned-byte 64) mask))
-                ,(%teddy-hits))
-              (incf i ,width)))
-
-  (defun %teddy-single-tail (width)
-    "The code that reads the last vector, which overlaps the one before."
-    `(when (and (< i limit) (>= (- limit start) ,width))
-       (let* ((tail-i (- limit ,width))
-              (skip (- i tail-i))
-              (mask (ash (%lut-mask (%load-8 sap tail-i) lo0 hi0 nibble)
-                         (- skip))))
-         (declare (type fixnum tail-i skip)
-                  (type (unsigned-byte 64) mask))
-         ,(%teddy-hits)
-         (return-from simd-find-teddy-sap-forward -1))))
-
-  (defun %teddy-single-search (width)
-    "The code that looks at the first byte of a literal only."
+  (defun %teddy-single-search (tier fn-name width)
     `(sb-sys:with-pinned-objects (wide0)
        (let* ((t0 (sb-sys:vector-sap wide0))
-              (lo0 (%load-8 t0 0))
-              (hi0 (%load-8 t0 64))
-              (nibble (%broadcast-8 15)))
-         ,(%teddy-single-loop width)
-         ,(%teddy-single-tail width)))))
+              (lo0 (%load-8/tier ,tier t0 0))
+              (hi0 (%load-8/tier ,tier t0 64))
+              (nibble (%broadcast-8/tier ,tier 15))
+              (zero-v (%broadcast-8/tier ,tier 0)))
+         ,@(%teddy-unrolled-loops
+            fn-name width 'limit
+            (lambda (at)
+              `(%lut-mask*/tier ,tier (%load-8/tier ,tier sap ,at)
+                                lo0 hi0 nibble zero-v)))))))
 
-(defmacro %teddy-vector-search ()
-  "Search the whole vectors of SAP from I, if the build has vectors.  With
-tables for two bytes and literals of two bytes or more, the first two bytes
-are looked at.  Else it is the first byte.  The loop after the macro does the
-rest."
-  (let ((width (regex-simd-width 1)))
-    (when (plusp width)
-      `(if (and wide1 (>= min-len 2))
-           ,(%teddy-pair-search width)
-           ,(%teddy-single-search width)))))
+(defmacro %define-teddy-forward-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers :shuffle-only t)
+             for width = (tier-width tier)
+             for fn-name = (%tier-fn-name 'simd-find-teddy-sap-forward tier)
+             collect
+             `(defun ,fn-name (sap start stop literals wide0 wide1 min-len case-fold
+                               &optional wide2 by-first)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start stop min-len)
+                         (type simple-vector literals)
+                         (type (simple-array (unsigned-byte 8) (128)) wide0)
+                         (type (or null (simple-array (unsigned-byte 8) (128))) wide1 wide2)
+                         (type (or null simple-vector) by-first)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let ((limit (- (+ stop 1) min-len))
+                      (i start))
+                  (declare (type fixnum limit i))
+                  (when (>= start limit)
+                    (return-from ,fn-name -1))
+                  ,@(when (plusp width)
+                      `((cond
+                          ((and wide2 wide1 (>= min-len 3))
+                           ,(%teddy-triple-search tier fn-name width))
+                          ((and wide1 (>= min-len 2))
+                           ,(%teddy-pair-search tier fn-name width))
+                          (t
+                           ,(%teddy-single-search tier fn-name width)))))
+                  (loop while (< i limit)
+                        do (when (and (teddy-first-byte-p wide0 (sb-sys:sap-ref-8 sap i))
+                                      (teddy-match-at-sap sap i literals stop case-fold by-first))
+                             (return-from ,fn-name i))
+                           (incf i))
+                  -1)))))
 
-(defun simd-find-teddy-sap-forward (sap start stop literals wide0 wide1
-                                    min-len case-fold)
-  "Return the first place in [START, STOP) where one of LITERALS is, or -1.
-WIDE0 and WIDE1 are the nibble tables of its first and second bytes, and
-MIN-LEN is the length of the shortest literal."
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum start stop min-len)
-           (type simple-vector literals)
-           (type (simple-array (unsigned-byte 8) (128)) wide0)
-           (type (or null (simple-array (unsigned-byte 8) (128))) wide1)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (let ((limit (- (+ stop 1) min-len))
-        (i start))
-    (declare (type fixnum limit i))
-    (when (>= start limit)
-      (return-from simd-find-teddy-sap-forward -1))
-    (%teddy-vector-search)
-    (loop while (< i limit)
-          do (when (and (teddy-first-byte-p wide0 (sb-sys:sap-ref-8 sap i))
-                        (teddy-match-at-sap sap i literals stop case-fold))
-               (return-from simd-find-teddy-sap-forward i))
-             (incf i))
-    -1))
+(%define-teddy-forward-tiers)
 
-(defun simd-find-teddy-sap-backward (sap low high literals stop case-fold)
+(defmacro %define-teddy-forward-dispatch ()
+  `(progn
+     (declaim (ftype (function * (values fixnum &optional)) simd-find-teddy-sap-forward))
+     (defun simd-find-teddy-sap-forward (sap start stop literals wide0 wide1 min-len case-fold
+                                         &optional wide2 by-first)
+       "Return the first place in [START, STOP) where one of LITERALS is, or -1.
+WIDE0, WIDE1, and optional WIDE2 are the nibble tables of the first three bytes,
+MIN-LEN is the length of the shortest literal, and optional BY-FIRST maps first
+bytes to candidate literal vectors."
+       (declare (type sb-sys:system-area-pointer sap)
+                (type fixnum start stop min-len)
+                (type simple-vector literals)
+                (type (simple-array (unsigned-byte 8) (128)) wide0)
+                (type (or null (simple-array (unsigned-byte 8) (128))) wide1 wide2)
+                (type (or null simple-vector) by-first))
+       (case (simd-tier)
+         ,@(loop for tier in (compiled-tiers :shuffle-only t)
+                 unless (eq tier :scalar)
+                   collect `(,tier (,(%tier-fn-name 'simd-find-teddy-sap-forward tier)
+                                    sap start stop literals wide0 wide1 min-len case-fold
+                                    wide2 by-first)))
+         (t (,(%tier-fn-name 'simd-find-teddy-sap-forward :scalar)
+             sap start stop literals wide0 wide1 min-len case-fold
+             wide2 by-first))))))
+
+(%define-teddy-forward-dispatch)
+
+(defun simd-find-teddy-sap-backward (sap low high literals stop case-fold
+                                     &optional by-first)
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum low high stop)
            (type simple-vector literals)
+           (type (or null simple-vector) by-first)
            (optimize (speed 3) (safety 0)))
   (loop for i of-type fixnum downfrom (1- high) to low
-        when (teddy-match-at-sap sap i literals stop case-fold)
+        when (teddy-match-at-sap sap i literals stop case-fold by-first)
           return i
         finally (return -1)))
 
@@ -721,33 +1095,36 @@ turn.  The second reads one at a time."
             do (tally a 0)
                (incf i ,width))))
 
-  (defun %count-tail (width mask-bits counter)
+  (defun %count-tail (tier width mask-bits counter)
     "The code that counts the last vector, which overlaps the one before, in
 COUNTER."
-    `(when (and (< i end) (>= (- end start) ,width))
-       (let* ((tail-i (- end ,width))
-              (skip (- i tail-i))
-              (mask (ash (the (unsigned-byte ,mask-bits)
-                              (%mask-8= (%load-8 sap tail-i) target))
-                         (- skip))))
-         (declare (type fixnum tail-i skip)
-                  (type (unsigned-byte 64) mask))
-         (incf ,counter (fpopcount mask))
-         (setf i end))))
+    (let ((shift (tier-lane-shift tier)))
+      `(when (and (< i end) (>= (- end start) ,width))
+         (let* ((tail-i (- end ,width))
+                (skip (- i tail-i))
+                (mask (ash (the (unsigned-byte ,mask-bits)
+                                (%mask-8=/tier ,tier (%load-8/tier ,tier sap tail-i)
+                                               target))
+                           (- (ash skip ,shift)))))
+           (declare (type fixnum tail-i skip)
+                    (type (unsigned-byte 64) mask))
+           (incf ,counter (fpopcount mask))
+           (setf i end)))))
 
   (defun %count-u8-avx512 ()
     "The code that counts with vectors of 64 bytes."
-    `(let ((target (%broadcast-8 byte))
+    `(let ((target (%broadcast-8/tier :avx512 byte))
            (a 0) (b 0) (c 0) (d 0))
        (declare (type (unsigned-byte 58) a b c d))
        (macrolet ((tally (sum lane-offset)
                     `(incf ,sum
                            (fpopcount
                             (the (unsigned-byte 64)
-                                 (%mask-8= (%load-8 sap (+ i ,lane-offset))
-                                           target))))))
+                                 (%mask-8=/tier :avx512
+                                                (%load-8/tier :avx512 sap (+ i ,lane-offset))
+                                                target))))))
          ,@(%count-tally-loops 64))
-       ,(%count-tail 64 64 'a)
+       ,(%count-tail :avx512 64 64 'a)
        (incf n (+ a b c d))))
 
   (defun %count-u8-avx2 ()
@@ -774,92 +1151,141 @@ COUNTER."
          (multiple-value-bind (l0 l1 l2 l3) (avx2:u64.4-values sum)
            (incf n (+ (the fixnum l0) (the fixnum l1)
                       (the fixnum l2) (the fixnum l3)))))
-       ,(%count-tail 32 32 'n))
+       ,(%count-tail :avx2 32 32 'n))
     #-#.(cl:if (cl:find-package "SB-SIMD-AVX2") '(and) '(or))
-    nil))
+    nil)
 
-(defmacro %count-u8-vectors ()
-  "Count the bytes of SAP that are BYTE, from I on, in whole vectors, if the
-build has vectors."
-  (case (regex-simd-width 1)
-    (64 (%count-u8-avx512))
-    (32 (%count-u8-avx2))))
+  (defun %count-u8-swar ()
+    "The code that counts with 64-bit SWAR words of 8 bytes."
+    `(let ((target (%broadcast-8/tier :swar byte))
+           (a 0) (b 0) (c 0) (d 0))
+       (declare (type (unsigned-byte 58) a b c d))
+       (macrolet ((tally (sum lane-offset)
+                    `(incf ,sum
+                           (fpopcount
+                            (the (unsigned-byte 64)
+                                 (%mask-8=/tier :swar
+                                                (%load-8/tier :swar sap (+ i ,lane-offset))
+                                                target))))))
+         ,@(%count-tally-loops 8))
+       ,(%count-tail :swar 8 64 'a)
+       (incf n (+ a b c d)))))
 
-(defun simd-count-u8-sap (sap start end byte)
-  "Count occurrences of BYTE in SAP[START..END) using 8-way unrolled SIMD."
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum start end)
-           (type (unsigned-byte 8) byte)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (let ((i start)
-        (n 0))
-    (declare (type fixnum i n))
-    (%count-u8-vectors)
-    (loop while (< i end)
-          do (when (= (sb-sys:sap-ref-8 sap i) byte)
-               (incf n))
-             (incf i))
-    n))
+(defmacro %define-count-u8-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-count-u8-sap tier)
+             collect
+             `(defun ,fn-name (sap start end byte)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (type (unsigned-byte 8) byte)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let ((i start)
+                      (n 0))
+                  (declare (type fixnum i n))
+                  ,(ecase tier
+                     (:avx512 (%count-u8-avx512))
+                     (:avx2   (%count-u8-avx2))
+                     (:swar   (%count-u8-swar))
+                     (:scalar nil))
+                  (loop while (< i end)
+                        do (when (= (sb-sys:sap-ref-8 sap i) byte)
+                             (incf n))
+                           (incf i))
+                  n)))))
+
+(%define-count-u8-tiers)
+
+(define-tiered-dispatch simd-count-u8-sap (sap start end byte)
+  :doc "Count occurrences of BYTE in SAP[START..END) using 8-way unrolled SIMD/SWAR."
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end)
+                          (type (unsigned-byte 8) byte))))
 
 ;; The vector part of the count is written by the functions below, when the
 ;; count is compiled.  The mask of a vector has a bit for each BYTE in it.  A
 ;; BYTE ends an empty line if the place before it is a BYTE too, so the mask
-;; is shifted by one place and ANDed with itself.  PREV is the last place of the
-;; vector before, which is the bit that is shifted in.
+;; is shifted by one lane and ANDed with itself.  PREV (or PREV-BYTE on :SWAR)
+;; is the last lane of the vector before, which is shifted in.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %empty-tally (width offset)
+  (defun %empty-tally (tier width offset)
     "The code that counts the vector of WIDTH bytes at I plus OFFSET."
     (declare (type (integer 1 64) width))
-    `(let ((mask (the (unsigned-byte ,width)
-                      (%mask-8= (%load-8 sap (+ i ,offset))
-                                target))))
-       (incf all (fpopcount mask))
-       (incf empty
-             (fpopcount
-              (logand mask
-                      (logior (ldb (byte ,width 0)
-                                   (ash mask 1))
-                              prev))))
-       (setf prev (ash mask ,(- 1 width))))))
+    (if (eq tier :swar)
+        `(let ((mask (the (unsigned-byte 64)
+                          (%mask-8=/tier :swar (%load-8/tier :swar sap (+ i ,offset))
+                                         target))))
+           (incf all (fpopcount mask))
+           (incf empty
+                 (fpopcount
+                  (logand mask
+                          (logior (ldb (byte 64 0) (ash mask 8))
+                                  prev-byte))))
+           (setf prev-byte (ash mask -56)))
+        `(let ((mask (the (unsigned-byte ,width)
+                          (%mask-8=/tier ,tier (%load-8/tier ,tier sap (+ i ,offset))
+                                         target))))
+           (incf all (fpopcount mask))
+           (incf empty
+                 (fpopcount
+                  (logand mask
+                          (logior (ldb (byte ,width 0)
+                                       (ash mask 1))
+                                  prev))))
+           (setf prev (ash mask ,(- 1 width))))))
 
-(defmacro %count-empty-vectors ()
-  "Count the bytes of SAP that are BYTE from I on, in whole vectors, if the
-build has vectors."
-  (let ((width (regex-simd-width 1)))
-    (when (plusp width)
-      `(let ((target (%broadcast-8 byte)))
-         (loop while (<= (+ i ,(* 4 width)) end)
-               do ,@(loop for k below 4
-                          collect (%empty-tally width (* k width)))
-                  (incf i ,(* 4 width)))
-         (loop while (<= (+ i ,width) end)
-               do ,(%empty-tally width 0)
-                  (incf i ,width))))))
+  (defun %count-empty-vectors-form (tier)
+    (let ((width (tier-width tier)))
+      (when (plusp width)
+        `(let ((target (%broadcast-8/tier ,tier byte))
+               ,@(when (eq tier :swar) '((prev-byte #x80))))
+           ,@(when (eq tier :swar) '((declare (type (unsigned-byte 8) prev-byte))))
+           (loop while (<= (+ i ,(* 4 width)) end)
+                 do ,@(loop for k below 4
+                            collect (%empty-tally tier width (* k width)))
+                    (incf i ,(* 4 width)))
+           (loop while (<= (+ i ,width) end)
+                 do ,(%empty-tally tier width 0)
+                    (incf i ,width))
+           ,@(when (eq tier :swar) '((setf prev (ash prev-byte -7)))))))))
 
-(defun simd-count-empty-lines-sap (sap start end byte)
-  "Count the occurrences of BYTE in SAP[START..END), and those that end an
+(defmacro %define-count-empty-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-count-empty-lines-sap tier)
+             collect
+             `(defun ,fn-name (sap start end byte)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (type (unsigned-byte 8) byte)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let ((i start)
+                      (empty 0)
+                      (all 0)
+                      ;; the last place was a byte that ends a line
+                      (prev 1))
+                  (declare (type fixnum i empty all)
+                           (type bit prev))
+                  ,(%count-empty-vectors-form tier)
+                  (loop while (< i end)
+                        do (cond ((/= (sb-sys:sap-ref-8 sap i) byte)
+                                  (setf prev 0))
+                                 (t (incf all)
+                                    (incf empty prev)
+                                    (setf prev 1)))
+                           (incf i))
+                  (values empty all))))))
+
+(%define-count-empty-tiers)
+
+(define-tiered-dispatch simd-count-empty-lines-sap (sap start end byte)
+  :doc "Count the occurrences of BYTE in SAP[START..END), and those that end an
 empty line.  START begins a line.  Return the empty ones and all."
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum start end)
-           (type (unsigned-byte 8) byte)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (let ((i start)
-        (empty 0)
-        (all 0)
-        ;; the last place was a byte that ends a line
-        (prev 1))
-    (declare (type fixnum i empty all)
-             (type bit prev))
-    (%count-empty-vectors)
-    (loop while (< i end)
-          do (cond ((/= (sb-sys:sap-ref-8 sap i) byte)
-                    (setf prev 0))
-                   (t (incf all)
-                      (incf empty prev)
-                      (setf prev 1)))
-             (incf i))
-    (values empty all)))
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end)
+                          (type (unsigned-byte 8) byte))))
 
 ;; The vector part of the search is written by the functions below, when the
 ;; search is compiled.  The mask of a vector has a bit for each BYTE in it.
@@ -868,7 +1294,7 @@ empty line.  START begins a line.  Return the empty ones and all."
 ;; vector that has it are dropped one at a time, until the one is the last.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %nth-pick-bit (base mask rest)
+  (defun %nth-pick-bit (fn-name shift base mask rest)
     "The code that returns the place after the REST-th bit of MASK.  BASE is the
 place of the vector."
     `(let ((m ,mask)
@@ -877,10 +1303,10 @@ place of the vector."
                 (type fixnum r))
        (loop repeat (1- r)
              do (setf m (logand m (1- m))))
-       (return-from simd-find-nth-u8-sap-forward
-         (values (+ ,base (the (mod 64) (ftzcnt m)) 1) 0))))
+       (return-from ,fn-name
+         (values (+ ,base (ash (the (mod 64) (ftzcnt m)) ,(- shift)) 1) 0))))
 
-  (defun %nth-block-hit (width)
+  (defun %nth-block-hit (fn-name shift width)
     "The code that finds the place in the block of four vectors, which has the
 bit that is next to find."
     (declare (type (integer 1 64) width))
@@ -889,31 +1315,31 @@ bit that is next to find."
         (decf rem tot)
         (incf i stride))
        ((>= c0 rem)
-        ,(%nth-pick-bit 'i 'm0 'rem))
+        ,(%nth-pick-bit fn-name shift 'i 'm0 'rem))
        ((>= (+ c0 c1) rem)
         (let ((r (- rem c0)))
-          ,(%nth-pick-bit `(+ i ,width) 'm1 'r)))
+          ,(%nth-pick-bit fn-name shift `(+ i ,width) 'm1 'r)))
        ((>= (+ c0 c1 c2) rem)
         (let ((r (- rem c0 c1)))
-          ,(%nth-pick-bit `(+ i ,(* 2 width)) 'm2 'r)))
+          ,(%nth-pick-bit fn-name shift `(+ i ,(* 2 width)) 'm2 'r)))
        (t
         (let ((r (- rem c0 c1 c2)))
-          ,(%nth-pick-bit `(+ i ,(* 3 width)) 'm3 'r)))))
+          ,(%nth-pick-bit fn-name shift `(+ i ,(* 3 width)) 'm3 'r)))))
 
-  (defun %nth-block-loop (width)
+  (defun %nth-block-loop (tier fn-name shift width)
     "The code that reads four vectors at a time."
     (declare (type (integer 1 64) width))
     `(loop while (<= (+ i stride) end)
            do (let* ((m0 (the (unsigned-byte 64)
-                              (%mask-8= (%load-8 sap i) target)))
+                              (%mask-8=/tier ,tier (%load-8/tier ,tier sap i) target)))
                      (m1 (the (unsigned-byte 64)
-                              (%mask-8= (%load-8 sap (+ i ,width)) target)))
+                              (%mask-8=/tier ,tier (%load-8/tier ,tier sap (+ i ,width)) target)))
                      (m2 (the (unsigned-byte 64)
-                              (%mask-8= (%load-8 sap (+ i ,(* 2 width)))
-                                        target)))
+                              (%mask-8=/tier ,tier (%load-8/tier ,tier sap (+ i ,(* 2 width)))
+                                             target)))
                      (m3 (the (unsigned-byte 64)
-                              (%mask-8= (%load-8 sap (+ i ,(* 3 width)))
-                                        target)))
+                              (%mask-8=/tier ,tier (%load-8/tier ,tier sap (+ i ,(* 3 width)))
+                                             target)))
                      (c0 (fpopcount m0))
                      (c1 (fpopcount m1))
                      (c2 (fpopcount m2))
@@ -921,55 +1347,66 @@ bit that is next to find."
                      (tot (+ c0 c1 c2 c3)))
                 (declare (type (unsigned-byte 64) m0 m1 m2 m3)
                          (type fixnum c0 c1 c2 c3 tot))
-                ,(%nth-block-hit width))))
+                ,(%nth-block-hit fn-name shift width))))
 
-  (defun %nth-single-loop (width)
+  (defun %nth-single-loop (tier fn-name shift width)
     "The code that reads one vector at a time, for what the blocks leave."
     (declare (type (integer 1 64) width))
     `(loop while (<= (+ i ,width) end)
            do (let* ((m (the (unsigned-byte 64)
-                             (%mask-8= (%load-8 sap i) target)))
+                             (%mask-8=/tier ,tier (%load-8/tier ,tier sap i) target)))
                      (c (fpopcount m)))
                 (declare (type (unsigned-byte 64) m)
                          (type fixnum c))
                 (when (>= c rem)
-                  ,(%nth-pick-bit 'i 'm 'rem))
+                  ,(%nth-pick-bit fn-name shift 'i 'm 'rem))
                 (decf rem c)
-                (incf i ,width)))))
+                (incf i ,width))))
 
-(defmacro %find-nth-vectors ()
-  "Look for the byte in whole vectors of SAP from I on, if the build has
-vectors."
-  (let ((width (regex-simd-width 1)))
-    (when (plusp width)
-      `(let ((target (%broadcast-8 byte))
-             (stride ,(* 4 width)))
-         (declare (type fixnum stride))
-         ,(%nth-block-loop width)
-         ,(%nth-single-loop width)))))
+  (defun %find-nth-vectors-form (tier fn-name)
+    (let ((width (tier-width tier))
+          (shift (tier-lane-shift tier)))
+      (when (plusp width)
+        `(let ((target (%broadcast-8/tier ,tier byte))
+               (stride ,(* 4 width)))
+           (declare (type fixnum stride))
+           ,(%nth-block-loop tier fn-name shift width)
+           ,(%nth-single-loop tier fn-name shift width))))))
 
-(defun simd-find-nth-u8-sap-forward (sap start end byte target-count)
-  "Return the offset after the TARGET-COUNT-th BYTE in SAP[START..END), and
-0, with 4-way unrolled SIMD popcount scanning.  If there are fewer, return END
+(defmacro %define-find-nth-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-find-nth-u8-sap-forward tier)
+             collect
+             `(defun ,fn-name (sap start end byte target-count)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end target-count)
+                         (type (unsigned-byte 8) byte)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (when (or (<= target-count 0) (>= start end))
+                  (return-from ,fn-name
+                    (values start (max 0 target-count))))
+                (let ((i start)
+                      (rem target-count))
+                  (declare (type fixnum i rem))
+                  ,(%find-nth-vectors-form tier fn-name)
+                  (loop while (< i end)
+                        do (when (= (sb-sys:sap-ref-8 sap i) byte)
+                             (decf rem)
+                             (when (zerop rem)
+                               (return-from ,fn-name (values (1+ i) 0))))
+                           (incf i))
+                  (values end rem))))))
+
+(%define-find-nth-tiers)
+
+(define-tiered-dispatch simd-find-nth-u8-sap-forward (sap start end byte target-count)
+  :doc "Return the offset after the TARGET-COUNT-th BYTE in SAP[START..END), and
+0, with 4-way unrolled SIMD/SWAR popcount scanning.  If there are fewer, return END
 and how many are left to find."
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum start end target-count)
-           (type (unsigned-byte 8) byte)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (when (or (<= target-count 0) (>= start end))
-    (return-from simd-find-nth-u8-sap-forward
-      (values start (max 0 target-count))))
-  (let ((i start)
-        (rem target-count))
-    (declare (type fixnum i rem))
-    (%find-nth-vectors)
-    (loop while (< i end)
-          do (when (= (sb-sys:sap-ref-8 sap i) byte)
-               (decf rem)
-               (when (zerop rem)
-                 (return-from simd-find-nth-u8-sap-forward (values (1+ i) 0))))
-             (incf i))
-    (values end rem)))
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end target-count)
+                          (type (unsigned-byte 8) byte))))
 
 ;; The vector part of the copy is written by the functions below, when the
 ;; copy is compiled.  PACKAGE-NAME is the package of the vectors, which is
@@ -1024,40 +1461,161 @@ there is no such package."
                    (let ((case-v (,broadcast 32)))
                      ,@(%replace-pass package width t))
                    (progn
-                     ,@(%replace-pass package width nil))))))))))
+                     ,@(%replace-pass package width nil)))))))))
 
-(defmacro %replace-u8-vectors ()
-  "Copy the vectors of SRC to DST from OFF on, if the build has vectors."
-  (case (regex-simd-width 1)
-    (64 (%replace-vectors "SB-SIMD-AVX512BW" 64))
-    (32 (%replace-vectors "SB-SIMD-AVX2" 32))))
+  (defun %replace-swar ()
+    "The code that copies 8-byte SWAR words, replacing FROM-BYTE with TO-BYTE."
+    `(when (>= len 8)
+       (let ((from-v (%broadcast-8/tier :swar from-byte))
+             (to-v (%broadcast-8/tier :swar to-byte))
+             (case-v (if (and fold-ascii (<= 97 from-byte 122))
+                         #x2020202020202020
+                         0)))
+         (declare (type (unsigned-byte 64) from-v to-v case-v))
+         (loop while (<= (+ off 8) len)
+               do (let* ((v (sb-sys:sap-ref-64 src (+ start off)))
+                         (msb (%mask-8=/tier :swar (logior v case-v) from-v))
+                         (full-m (%swar-msb-to-full-mask msb)))
+                    (declare (type (unsigned-byte 64) v msb full-m))
+                    (setf (sb-sys:sap-ref-64 dst (+ dst-start off))
+                          (logior (logandc2 v full-m) (logand to-v full-m))))
+                  (incf off 8))
+         (when (< off len)
+           (let* ((tail (- len 8))
+                  (v (sb-sys:sap-ref-64 src (+ start tail)))
+                  (msb (%mask-8=/tier :swar (logior v case-v) from-v))
+                  (full-m (%swar-msb-to-full-mask msb)))
+             (declare (type fixnum tail)
+                      (type (unsigned-byte 64) v msb full-m))
+             (setf (sb-sys:sap-ref-64 dst (+ dst-start tail))
+                   (logior (logandc2 v full-m) (logand to-v full-m))
+                   off len)))))))
 
-(defun simd-replace-u8-sap (src start end dst dst-start from-byte to-byte
-                            &optional fold-ascii)
-  "Branchlessly copy SRC[START..END) to DST[DST-START..), replacing FROM-BYTE
+(defmacro %define-replace-u8-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-replace-u8-sap tier)
+             collect
+             `(defun ,fn-name (src start end dst dst-start from-byte to-byte
+                               &optional fold-ascii)
+                (declare (type sb-sys:system-area-pointer src dst)
+                         (type fixnum start end dst-start)
+                         (type (unsigned-byte 8) from-byte to-byte)
+                         (type boolean fold-ascii)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let* ((len (- end start))
+                       (off 0)
+                       (hi-byte (if (and fold-ascii (<= 97 from-byte 122))
+                                    (- from-byte 32)
+                                    from-byte)))
+                  (declare (type fixnum len off)
+                           (type (unsigned-byte 8) hi-byte))
+                  (when (<= len 0)
+                    (return-from ,fn-name nil))
+                  ,(ecase tier
+                     (:avx512 (%replace-vectors "SB-SIMD-AVX512BW" 64))
+                     (:avx2   (%replace-vectors "SB-SIMD-AVX2" 32))
+                     (:swar   (%replace-swar))
+                     (:scalar nil))
+                  (loop while (< off len)
+                        for b of-type (unsigned-byte 8)
+                          = (sb-sys:sap-ref-8 src (+ start off))
+                        do (setf (sb-sys:sap-ref-8 dst (+ dst-start off))
+                                 (if (or (= b from-byte) (= b hi-byte)) to-byte b))
+                           (incf off))
+                  nil)))))
+
+(%define-replace-u8-tiers)
+
+(define-tiered-dispatch simd-replace-u8-sap
+    (src start end dst dst-start from-byte to-byte &optional fold-ascii)
+  :doc "Branchlessly copy SRC[START..END) to DST[DST-START..), replacing FROM-BYTE
 with TO-BYTE (and uppercase ASCII counterpart when FOLD-ASCII is true).
 Safe when SRC and DST point to the same memory with START = DST-START."
-  (declare (type sb-sys:system-area-pointer src dst)
-           (type fixnum start end dst-start)
-           (type (unsigned-byte 8) from-byte to-byte)
-           (type boolean fold-ascii)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (let* ((len (- end start))
-         (off 0)
-         (hi-byte (if (and fold-ascii (<= 97 from-byte 122))
-                      (- from-byte 32)
-                      from-byte)))
-    (declare (type fixnum len off)
-             (type (unsigned-byte 8) hi-byte))
-    (when (<= len 0)
-      (return-from simd-replace-u8-sap nil))
-    (%replace-u8-vectors)
-    (loop while (< off len)
-          for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 src (+ start off))
-          do (setf (sb-sys:sap-ref-8 dst (+ dst-start off))
-                   (if (or (= b from-byte) (= b hi-byte)) to-byte b))
-             (incf off))
-    nil))
+  :declarations ((declare (type sb-sys:system-area-pointer src dst)
+                          (type fixnum start end dst-start)
+                          (type (unsigned-byte 8) from-byte to-byte)
+                          (type boolean fold-ascii))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %swap-swar-loop ()
+    "In-place 8-byte SWAR swap of BYTE-A and BYTE-B from I up to END."
+    `(when (<= (+ i 8) end)
+       (let ((a-v (%broadcast-8/tier :swar byte-a))
+             (b-v (%broadcast-8/tier :swar byte-b))
+             (xor-v (%broadcast-8/tier :swar (logxor byte-a byte-b))))
+         (declare (type (unsigned-byte 64) a-v b-v xor-v))
+         (loop while (<= (+ i 8) end)
+               do (let* ((v (sb-sys:sap-ref-64 sap i))
+                         (m (logior (%mask-8=/tier :swar v a-v)
+                                    (%mask-8=/tier :swar v b-v)))
+                         (full-m (%swar-msb-to-full-mask m)))
+                    (declare (type (unsigned-byte 64) v m full-m))
+                    (setf (sb-sys:sap-ref-64 sap i)
+                          (logxor v (logand xor-v full-m))))
+                  (incf i 8)))))
+
+  (defun %swap-vectors (package-name width)
+    "In-place vector swap of BYTE-A and BYTE-B in non-overlapping WIDTH-byte
+blocks from I up to END."
+    (declare (type string package-name)
+             (type (integer 1 64) width))
+    (let ((package (find-package package-name)))
+      (when package
+        (flet ((operation (suffix)
+                 (find-symbol (format nil "U8.~D~A" width suffix) package)))
+          (let ((broadcast (operation "-BROADCAST"))
+                (sap-ref (operation "-SAP-REF"))
+                (same (operation "="))
+                (select (operation "-IF")))
+            `(when (<= (+ i ,width) end)
+               (let ((a-v (,broadcast byte-a))
+                     (b-v (,broadcast byte-b)))
+                 (loop while (<= (+ i ,width) end)
+                       do (let* ((v (,sap-ref sap i))
+                                 (ma (,same v a-v))
+                                 (mb (,same v b-v))
+                                 (r (,select ma b-v v)))
+                            (setf (,sap-ref sap i) (,select mb a-v r)))
+                          (incf i ,width))))))))))
+
+(defmacro %define-swap-u8-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-swap-u8-sap tier)
+             collect
+             `(defun ,fn-name (sap start end byte-a byte-b)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (type (unsigned-byte 8) byte-a byte-b)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (when (or (>= start end) (= byte-a byte-b))
+                  (return-from ,fn-name nil))
+                (let ((i start))
+                  (declare (type fixnum i))
+                  ,(ecase tier
+                     (:avx512 `(progn ,(%swap-vectors "SB-SIMD-AVX512BW" 64)
+                                      ,@(when (compiled-swar-p)
+                                          (list (%swap-swar-loop)))))
+                     (:avx2   `(progn ,(%swap-vectors "SB-SIMD-AVX2" 32)
+                                      ,@(when (compiled-swar-p)
+                                          (list (%swap-swar-loop)))))
+                     (:swar   (%swap-swar-loop))
+                     (:scalar nil))
+                  (loop while (< i end)
+                        for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap i)
+                        do (cond ((= b byte-a) (setf (sb-sys:sap-ref-8 sap i) byte-b))
+                                 ((= b byte-b) (setf (sb-sys:sap-ref-8 sap i) byte-a)))
+                           (incf i))
+                  nil)))))
+
+(%define-swap-u8-tiers)
+
+(define-tiered-dispatch simd-swap-u8-sap (sap start end byte-a byte-b)
+  :doc "Swap every occurrence of BYTE-A and BYTE-B in-place in SAP[START..END)."
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end)
+                          (type (unsigned-byte 8) byte-a byte-b))))
 
 ;;; UB8-VECTOR convenience wrappers
 
@@ -1300,10 +1858,12 @@ The string is looked for, and the run is followed back from it."
           (simd-find-teddy-sap-forward
            sap low teddy-stop literals
            (pf-teddy-wide0 pf) (pf-teddy-wide1 pf)
-           min-len (pf-case-fold pf)))
+           min-len (pf-case-fold pf)
+           (pf-teddy-wide2 pf) (pf-teddy-by-first pf)))
         (simd-find-teddy-sap-backward
          sap low (1+ (min high (- stop min-len)))
-         literals stop (pf-case-fold pf)))))
+         literals stop (pf-case-fold pf)
+         (pf-teddy-by-first pf)))))
 
 (declaim (ftype (function (compiled-regexp sb-sys:system-area-pointer
                            fixnum fixnum fixnum fixnum fixnum)
@@ -1366,56 +1926,61 @@ on, or nil if there is no such package."
                           (setf (,sap-ref dst-sap j)
                                 (,select m (,add v delta-v) v)))
                         (incf i ,width)
-                        (incf j ,width)))))))))
+                        (incf j ,width))))))))
 
-(defmacro %translit-u8-vectors ()
-  "Transliterate the vectors of SRC-SAP into DST-SAP from I on, if the build
-has vectors."
-  (case (regex-simd-width 1)
-    (64 (%translit-vectors "SB-SIMD-AVX512BW" 64))
-    (32 (%translit-vectors "SB-SIMD-AVX2" 32))))
+  (defun %translit-swar ()
+    "The code that transliterates 8-byte SWAR words for ASCII ranges (lo + span <= 127)."
+    `(when (and (>= (- end start) 8)
+                (<= (+ (the fixnum lo) (the fixnum span)) 127))
+       (loop with lo-v of-type (unsigned-byte 64) = (%broadcast-8/tier :swar lo)
+             with span-v of-type (unsigned-byte 64) = (%broadcast-8/tier :swar span)
+             with delta-v of-type (unsigned-byte 64) = (%broadcast-8/tier :swar delta)
+             while (<= (+ i 8) end)
+             do (let* ((v (sb-sys:sap-ref-64 src-sap i))
+                       (msb (%mask-range-8/tier :swar v lo-v span-v 0))
+                       (full-m (%swar-msb-to-full-mask msb)))
+                  (declare (type (unsigned-byte 64) v msb full-m))
+                  (setf (sb-sys:sap-ref-64 dst-sap j)
+                        (%swar-add-u8 v (logand delta-v full-m))))
+                (incf i 8)
+                (incf j 8)))))
 
-(defun simd-translit-range-sap (src-sap dst-sap start end lo span delta)
-  "Transliterate SRC-SAP[START..END) into DST-SAP[0..END-START), adding DELTA
+(defmacro %define-translit-range-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-translit-range-sap tier)
+             collect
+             `(defun ,fn-name (src-sap dst-sap start end lo span delta)
+                (declare (type sb-sys:system-area-pointer src-sap dst-sap)
+                         (type fixnum start end)
+                         (type (unsigned-byte 8) lo span delta)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (let ((i start)
+                      (j 0))
+                  (declare (type fixnum i j))
+                  ,(ecase tier
+                     (:avx512 (%translit-vectors "SB-SIMD-AVX512BW" 64))
+                     (:avx2   (%translit-vectors "SB-SIMD-AVX2" 32))
+                     (:swar   (%translit-swar))
+                     (:scalar nil))
+                  (loop while (< i end)
+                        do (let ((b (sb-sys:sap-ref-8 src-sap i)))
+                             (setf (sb-sys:sap-ref-8 dst-sap j)
+                                   (if (<= (logand (- b lo) #xff) span)
+                                       (logand (+ b delta) #xff)
+                                       b)))
+                           (incf i)
+                           (incf j))
+                  (the fixnum (- end start)))))))
+
+(%define-translit-range-tiers)
+
+(define-tiered-dispatch simd-translit-range-sap (src-sap dst-sap start end lo span delta)
+  :doc "Transliterate SRC-SAP[START..END) into DST-SAP[0..END-START), adding DELTA
 (mod 256) to bytes B where (B - LO) mod 256 <= SPAN."
-  (declare (type sb-sys:system-area-pointer src-sap dst-sap)
-           (type fixnum start end)
-           (type (unsigned-byte 8) lo span delta)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (let ((i start)
-        (j 0))
-    (declare (type fixnum i j))
-    (%translit-u8-vectors)
-    (loop while (< i end)
-          do (let ((b (sb-sys:sap-ref-8 src-sap i)))
-               (setf (sb-sys:sap-ref-8 dst-sap j)
-                     (if (<= (logand (- b lo) #xff) span)
-                         (logand (+ b delta) #xff)
-                         b)))
-             (incf i)
-             (incf j))
-    (the fixnum (- end start))))
-
-(defmacro %cr-match-mask (kind v lo0-v span0-v lo1-v span1-v t0 t1 delim-v
-                          low high nibble zero-v)
-  "Return the width-bit mask of bytes in vector V belonging to CHARSET-RUN KIND."
-  (let ((wmask `(ldb (byte ,(if (simd-backend-p "avx512") 64 32) 0) -1)))
-    (ecase kind
-      (:range
-       `(%mask-range-8 ,v ,lo0-v ,span0-v ,zero-v))
-      (:range2
-       `(logior (%mask-range-8 ,v ,lo0-v ,span0-v ,zero-v)
-                (%mask-range-8 ,v ,lo1-v ,span1-v ,zero-v)))
-      (:pos-lut
-       `(%lut-mask ,v ,low ,high ,nibble))
-      (:neg-bytes2
-       `(logxor (logior (%mask-8= ,v ,t0) (%mask-8= ,v ,t1)) ,wmask))
-      (:neg-range
-       `(logxor (logior (%mask-range-8 ,v ,lo0-v ,span0-v ,zero-v)
-                        (%mask-8= ,v ,delim-v))
-                ,wmask))
-      (:neg-lut
-       `(logxor (%lut-mask ,v ,low ,high ,nibble) ,wmask)))))
+  :declarations ((declare (type sb-sys:system-area-pointer src-sap dst-sap)
+                          (type fixnum start end)
+                          (type (unsigned-byte 8) lo span delta))))
 
 (defmacro %cr-scalar-match-p (kind b lo0 hi0 lo1 hi1 b0 b1 delim wide)
   (ecase kind
@@ -1429,70 +1994,71 @@ has vectors."
                                 (aref ,wide (+ 64 (logand (ash ,b -4) 15))))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %cr-scan-bindings (kind)
+  (defun %cr-scan-bindings (tier kind)
     "The vectors that the scanner of KIND needs, as bindings of a LET*."
     (let ((ranges (member kind '(:range :range2 :neg-range)))
           (lut (member kind '(:pos-lut :neg-lut))))
       `(,@(when ranges
-            `((lo0-v (%broadcast-8 lo0))
-              (span0-v (%broadcast-8 span0))
-              (zero-v (%broadcast-8 0))))
+            `((lo0-v (%broadcast-8/tier ,tier lo0))
+              (span0-v (%broadcast-8/tier ,tier span0))
+              (zero-v (%broadcast-8/tier ,tier 0))))
         ,@(when (eq kind :range2)
-            `((lo1-v (%broadcast-8 lo1))
-              (span1-v (%broadcast-8 span1))))
+            `((lo1-v (%broadcast-8/tier ,tier lo1))
+              (span1-v (%broadcast-8/tier ,tier span1))))
         ,@(when (eq kind :neg-bytes2)
-            `((t0 (%broadcast-8 b0))
-              (t1 (%broadcast-8 b1))))
+            `((t0 (%broadcast-8/tier ,tier b0))
+              (t1 (%broadcast-8/tier ,tier b1))))
         ,@(when (eq kind :neg-range)
-            `((delim-v (%broadcast-8 delim))))
+            `((delim-v (%broadcast-8/tier ,tier delim))))
         ,@(when lut
             `((tables (sb-sys:vector-sap
                        (the (simple-array (unsigned-byte 8) (128)) wide)))
-              (low (%load-8 tables 0))
-              (high (%load-8 tables 64))
-              (nibble (%broadcast-8 15)))))))
+              (low (%load-8/tier ,tier tables 0))
+              (high (%load-8/tier ,tier tables 64))
+              (nibble (%broadcast-8/tier ,tier 15)))))))
 
-  (defun %cr-scan-hit-mask (kind invert-p width pos-form)
+  (defun %cr-scan-hit-mask (tier kind invert-p pos-form)
     "The mask of the vector at POS-FORM, with a bit for each byte that the
 scanner is looking for.  With INVERT-P that is a byte that is not in the set."
-    (declare (type (integer 1 64) width))
-    (let ((raw `(%cr-match-mask ,kind (%load-8 sap ,pos-form)
-                                lo0-v span0-v lo1-v span1-v
-                                t0 t1 delim-v low high nibble zero-v)))
-      (if invert-p `(logxor ,raw (ldb (byte ,width 0) -1)) raw)))
+    (let ((raw `(%cr-match-mask/tier ,tier ,kind (%load-8/tier ,tier sap ,pos-form)
+                                     lo0-v span0-v lo1-v span1-v
+                                     t0 t1 delim-v low high nibble zero-v)))
+      (if invert-p `(logxor ,raw ,(tier-all-lanes-mask tier)) raw)))
 
-  (defun %cr-scan-vectors (name kind invert-p not-found-expr width)
+  (defun %cr-scan-vectors (fn-name tier kind invert-p not-found-expr width)
     "The code that looks at the vectors of WIDTH bytes from START, and the
-last one, which overlaps the one before.  It returns from NAME."
+last one, which overlaps the one before.  It returns from FN-NAME."
     (declare (type (integer 1 64) width))
-    `(when (>= (- end start) ,width)
-       (,@(if (member kind '(:pos-lut :neg-lut))
-              '(sb-sys:with-pinned-objects (wide))
-              '(progn))
-        (let* ,(%cr-scan-bindings kind)
-          ,@(when (member kind '(:range :range2 :neg-range))
-              '((declare (ignorable zero-v))))
-          (loop while (<= (+ i ,width) end)
-                do (let ((mask ,(%cr-scan-hit-mask kind invert-p width 'i)))
-                     (declare (type (unsigned-byte 64) mask))
-                     (when (plusp mask)
-                       (return-from ,name
-                         (+ i (the (mod 64) (ftzcnt mask))))))
-                   (incf i ,width))
-          (when (< i end)
-            (let* ((tail-i (- end ,width))
-                   (skip (- i tail-i))
-                   (mask (ash (the (unsigned-byte 64)
-                                   ,(%cr-scan-hit-mask kind invert-p width
-                                                       'tail-i))
-                              (- skip))))
-              (declare (type fixnum tail-i skip)
-                       (type (unsigned-byte 64) mask))
-              (when (plusp mask)
-                (return-from ,name (+ i (the (mod 64) (ftzcnt mask)))))))
-          (return-from ,name ,not-found-expr)))))
+    (let ((shift (tier-lane-shift tier)))
+      `(when (>= (- end start) ,width)
+         (,@(if (member kind '(:pos-lut :neg-lut))
+                '(sb-sys:with-pinned-objects (wide))
+                '(progn))
+          (let* ,(%cr-scan-bindings tier kind)
+            ,@(when (member kind '(:range :range2 :neg-range))
+                '((declare (ignorable zero-v))))
+            (loop while (<= (+ i ,width) end)
+                  do (let ((mask ,(%cr-scan-hit-mask tier kind invert-p 'i)))
+                       (declare (type (unsigned-byte 64) mask))
+                       (when (plusp mask)
+                         (return-from ,fn-name
+                           (+ i (ash (the (mod 64) (ftzcnt mask)) ,(- shift))))))
+                     (incf i ,width))
+            (when (< i end)
+              (let* ((tail-i (- end ,width))
+                     (skip (- i tail-i))
+                     (mask (ash (the (unsigned-byte 64)
+                                     ,(%cr-scan-hit-mask tier kind invert-p
+                                                         'tail-i))
+                                (- (ash skip ,shift)))))
+                (declare (type fixnum tail-i skip)
+                         (type (unsigned-byte 64) mask))
+                (when (plusp mask)
+                  (return-from ,fn-name
+                    (+ i (ash (the (mod 64) (ftzcnt mask)) ,(- shift)))))))
+            (return-from ,fn-name ,not-found-expr))))))
 
-  (defun %cr-scan-scalar (name kind invert-p)
+  (defun %cr-scan-scalar (fn-name kind invert-p)
     "The code that looks at the bytes that are left, one at a time."
     (let ((in-set `(%cr-scalar-match-p
                     ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
@@ -1500,19 +2066,64 @@ last one, which overlaps the one before.  It returns from NAME."
       `(loop while (< i end)
              for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 sap i)
              do (when ,(if invert-p `(not ,in-set) in-set)
-                  (return-from ,name i))
+                  (return-from ,fn-name i))
                 (incf i))))
 
-  (defun %gen-cr-scan-form (name kind invert-p not-found-expr width)
-    "The body of a scanner of KIND, which returns from NAME the first byte
+  (defun %cr-scan-swar-syntax-mode (fn-name syntax-mode invert-p not-found-expr)
+    `(when (>= (- end start) 8)
+       (let ((delim-v (%broadcast-8/tier :swar delim)))
+         (declare (type (unsigned-byte 64) delim-v))
+         (loop while (<= (+ i 8) end)
+               do (let* ((raw (%swar-utf8-syntax-ascii-mask
+                               ,syntax-mode (sb-sys:sap-ref-64 sap i) delim-v))
+                         (mask ,(if invert-p
+                                    `(logxor raw #x8080808080808080)
+                                    'raw)))
+                    (declare (type (unsigned-byte 64) raw mask))
+                    (when (plusp mask)
+                      (return-from ,fn-name
+                        (+ i (ash (the (mod 64) (ftzcnt mask)) -3)))))
+                  (incf i 8))
+         (when (< i end)
+           (let* ((tail-i (- end 8))
+                  (skip (- i tail-i))
+                  (raw (%swar-utf8-syntax-ascii-mask
+                        ,syntax-mode (sb-sys:sap-ref-64 sap tail-i) delim-v))
+                  (mask (ash (the (unsigned-byte 64)
+                                  ,(if invert-p
+                                       `(logxor raw #x8080808080808080)
+                                       'raw))
+                             (- (ash skip 3)))))
+             (declare (type fixnum tail-i skip)
+                      (type (unsigned-byte 64) raw mask))
+             (when (plusp mask)
+               (return-from ,fn-name
+                 (+ i (ash (the (mod 64) (ftzcnt mask)) -3))))))
+         (return-from ,fn-name ,not-found-expr))))
+
+  (defun %cr-scan-swar-syntax (fn-name kind invert-p not-found-expr)
+    `(case (cr-swar-syntax cr)
+       ,@(if (eq kind :pos-lut)
+             `((:word  ,(%cr-scan-swar-syntax-mode fn-name :word invert-p not-found-expr))
+               (:space ,(%cr-scan-swar-syntax-mode fn-name :space invert-p not-found-expr)))
+             `((:not-word  ,(%cr-scan-swar-syntax-mode fn-name :not-word invert-p not-found-expr))
+               (:not-space ,(%cr-scan-swar-syntax-mode fn-name :not-space invert-p not-found-expr))))))
+
+  (defun %gen-cr-scan-form (fn-name tier kind invert-p not-found-expr width)
+    "The body of a scanner of KIND, which returns from FN-NAME the first byte
 that is in the set, or with INVERT-P the first that is not."
     (declare (type (integer 0 64) width))
-    `(let ((i start))
-       (declare (type fixnum i))
-       ,@(when (plusp width)
-           (list (%cr-scan-vectors name kind invert-p not-found-expr width)))
-       ,(%cr-scan-scalar name kind invert-p)
-       ,not-found-expr)))
+    (let ((swar-lut-p (and (eq tier :swar) (member kind '(:pos-lut :neg-lut)))))
+      `(let ((i start))
+         (declare (type fixnum i))
+         ,@(cond
+             (swar-lut-p
+              (list (%cr-scan-swar-syntax fn-name kind invert-p not-found-expr)))
+             ((plusp width)
+              (list (%cr-scan-vectors fn-name tier kind invert-p
+                                      not-found-expr width))))
+         ,(%cr-scan-scalar fn-name kind invert-p)
+         ,not-found-expr))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %cr-kind-dispatch (kinds body-function)
@@ -1537,24 +2148,32 @@ for its kind.  BODY-FUNCTION gives the code for each of KINDS."
                  collect `(,kind ,(funcall body-function kind)))))))
 
 (defmacro %define-cr-scanner (name invert-p not-found-expr)
-  (let ((width (regex-simd-width 1)))
-    (declare (type (integer 0 64) width))
-    `(progn
-       (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
-                                  charset-run)
-                                 (values fixnum &optional))
-                       ,name))
-       (defun ,name (sap start end cr)
-         (declare (type sb-sys:system-area-pointer sap)
-                  (type fixnum start end)
-                  (type charset-run cr)
-                  (optimize (speed 3) (safety 0) (debug 0)))
-         (when (>= start end)
-           (return-from ,name ,not-found-expr))
-         ,(%cr-kind-dispatch
-           '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut)
-           (lambda (kind)
-             (%gen-cr-scan-form name kind invert-p not-found-expr width)))))))
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for width = (tier-width tier)
+             for fn-name = (%tier-fn-name name tier)
+             collect
+             `(progn
+                (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
+                                           charset-run)
+                                          (values fixnum &optional))
+                                ,fn-name))
+                (defun ,fn-name (sap start end cr)
+                  (declare (type sb-sys:system-area-pointer sap)
+                           (type fixnum start end)
+                           (type charset-run cr)
+                           (optimize (speed 3) (safety 0) (debug 0)))
+                  (when (>= start end)
+                    (return-from ,fn-name ,not-found-expr))
+                  ,(%cr-kind-dispatch
+                    '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut)
+                    (lambda (kind)
+                      (%gen-cr-scan-form fn-name tier kind invert-p
+                                         not-found-expr width))))))
+     (define-tiered-dispatch ,name (sap start end cr)
+       :declarations ((declare (type sb-sys:system-area-pointer sap)
+                               (type fixnum start end)
+                               (type charset-run cr))))))
 
 (%define-cr-scanner simd-find-charset-run-start-sap nil -1)
 (%define-cr-scanner simd-find-charset-run-end-sap t end)
@@ -1575,49 +2194,77 @@ for its kind.  BODY-FUNCTION gives the code for each of KINDS."
 
 ;; The forms of the scanners are made by the functions below, when the
 ;; scanners are compiled.  INVERT-P is true for a scanner that looks for the
-;; first character that is not in the set, and NAME is the scanner.
+;; first character that is not in the set, and FN-NAME is the per-tier scanner.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %utf8-scan-until (name invert-p stop)
+  (defun %utf8-scan-until (fn-name invert-p stop)
     "The code that goes through the characters from I up to STOP, one at a
 time, and returns the place of the first one that is in the set."
     `(loop while (< i ,stop)
            do (multiple-value-bind (hit next) (in-set-p i)
                 (when ,(if invert-p '(not hit) 'hit)
-                  (return-from ,name i))
+                  (return-from ,fn-name i))
                 (setf i next))))
 
-  (defun %utf8-vector-hit (name invert-p width wbits)
+  (defun %utf8-vector-hit (fn-name tier invert-p width wbits)
     "The code that returns the first place of a vector of ASCII bytes that
 is in the set, if there is one, and else goes on to the next vector.  The mask
 of the vector has WBITS bits."
     (declare (type (integer 1 64) width wbits))
     `(let ((m ,(if invert-p
-                   `(logxor (%lut-mask v low high nibble)
+                   `(logxor (%lut-mask/tier ,tier v low high nibble)
                             (ldb (byte ,wbits 0) -1))
-                   `(%lut-mask v low high nibble))))
+                   `(%lut-mask/tier ,tier v low high nibble))))
        (declare (type (unsigned-byte ,wbits) m))
        (when (plusp m)
-         (return-from ,name (+ i (the (mod 64) (ftzcnt m)))))
+         (return-from ,fn-name (+ i (the (mod 64) (ftzcnt m)))))
        (incf i ,width)))
 
-  (defun %utf8-vector-loop (name invert-p width wbits)
+  (defun %utf8-vector-loop (fn-name tier invert-p width wbits)
     "The code that goes through the vectors of WIDTH bytes from I on.  A
 vector with a byte that is not ASCII is done one character at a time."
     (declare (type (integer 1 64) width wbits))
     `(when (>= (- end start) ,width)
        (sb-sys:with-pinned-objects (wide)
          (let* ((tables (sb-sys:vector-sap wide))
-                (low (%load-8 tables 0))
-                (high (%load-8 tables 64))
-                (nibble (%broadcast-8 15)))
+                (low (%load-8/tier ,tier tables 0))
+                (high (%load-8/tier ,tier tables 64))
+                (nibble (%broadcast-8/tier ,tier 15)))
            (loop while (<= (+ i ,width) end)
-                 do (let ((v (%load-8 sap i)))
-                      (if (zerop (%nonascii-mask-8 v))
-                          ,(%utf8-vector-hit name invert-p width wbits)
+                 do (let ((v (%load-8/tier ,tier sap i)))
+                      (if (zerop (%nonascii-mask-8/tier ,tier v))
+                          ,(%utf8-vector-hit fn-name tier invert-p width wbits)
                           (let ((block-end (+ i ,width)))
                             (declare (type fixnum block-end))
-                            ,(%utf8-scan-until name invert-p 'block-end)))))))))
+                            ,(%utf8-scan-until fn-name invert-p 'block-end)))))))))
+
+  (defun %utf8-swar-mode-loop (fn-name syntax-mode invert-p)
+    `(when (>= (- end start) 8)
+       (let ((delim-v (%broadcast-8/tier :swar (cr-delim cr))))
+         (declare (type (unsigned-byte 64) delim-v))
+         (loop while (<= (+ i 8) end)
+               do (let ((v (sb-sys:sap-ref-64 sap i)))
+                    (declare (type (unsigned-byte 64) v))
+                    (if (zerop (%nonascii-mask-8/tier :swar v))
+                        (let* ((raw (%swar-utf8-syntax-ascii-mask ,syntax-mode v delim-v))
+                               (m ,(if invert-p
+                                       `(logxor raw #x8080808080808080)
+                                       'raw)))
+                          (declare (type (unsigned-byte 64) raw m))
+                          (when (plusp m)
+                            (return-from ,fn-name
+                              (+ i (ash (the (mod 64) (ftzcnt m)) -3))))
+                          (incf i 8))
+                        (let ((block-end (+ i 8)))
+                          (declare (type fixnum block-end))
+                          ,(%utf8-scan-until fn-name invert-p 'block-end))))))))
+
+  (defun %utf8-swar-loop (fn-name invert-p)
+    `(case mode
+       (:word      ,(%utf8-swar-mode-loop fn-name :word invert-p))
+       (:not-word  ,(%utf8-swar-mode-loop fn-name :not-word invert-p))
+       (:space     ,(%utf8-swar-mode-loop fn-name :space invert-p))
+       (:not-space ,(%utf8-swar-mode-loop fn-name :not-space invert-p))))
 
   (defun %utf8-in-set-function ()
     "The function of the scanner that tells if the character at POS is in the
@@ -1643,34 +2290,44 @@ set, and where the next one is."
 first character from START that is in the set, or with INVERT-P the first
 that is not.  NOT-FOUND-EXPR is what it returns if there is none.  A byte
 that does not belong to a UTF-8 character is in no set."
-  (let* ((width (regex-simd-width 1))
-         (wbits (if (= width 64) 64 32)))
-    `(progn
-       (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
-                                  charset-run)
-                                 (values fixnum &optional))
-                       ,name))
-       (defun ,name (sap start end cr)
-         (declare (type sb-sys:system-area-pointer sap)
-                  (type fixnum start end)
-                  (type charset-run cr)
-                  (optimize (speed 3) (safety 0) (debug 0)))
-         (let ((wide (cr-lut-wide cr))
-               (mode (cr-utf8-syntax cr))
-               (class-mask (cr-class-mask cr))
-               (ascii-lo (cr-ascii-lo cr))
-               (ascii-hi (cr-ascii-hi cr))
-               (i start))
-           (declare (type (simple-array (unsigned-byte 8) (128)) wide)
-                    (type fixnum class-mask i)
-                    (type (unsigned-byte 64) ascii-lo ascii-hi)
-                    (ignorable wide))
-           (flet (,(%utf8-in-set-function))
-             (declare (inline in-set-p))
-             ,@(when (plusp width)
-                 (list (%utf8-vector-loop name invert-p width wbits)))
-             ,(%utf8-scan-until name invert-p 'end)
-             ,not-found-expr))))))
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for width = (tier-width tier)
+             for wbits = (tier-mask-bits tier)
+             for fn-name = (%tier-fn-name name tier)
+             collect
+             `(progn
+                (declaim (ftype (function (sb-sys:system-area-pointer fixnum fixnum
+                                           charset-run)
+                                          (values fixnum &optional))
+                                ,fn-name))
+                (defun ,fn-name (sap start end cr)
+                  (declare (type sb-sys:system-area-pointer sap)
+                           (type fixnum start end)
+                           (type charset-run cr)
+                           (optimize (speed 3) (safety 0) (debug 0)))
+                  (let ((wide (cr-lut-wide cr))
+                        (mode (cr-utf8-syntax cr))
+                        (class-mask (cr-class-mask cr))
+                        (ascii-lo (cr-ascii-lo cr))
+                        (ascii-hi (cr-ascii-hi cr))
+                        (i start))
+                    (declare (type (simple-array (unsigned-byte 8) (128)) wide)
+                             (type fixnum class-mask i)
+                             (type (unsigned-byte 64) ascii-lo ascii-hi)
+                             (ignorable wide))
+                    (flet (,(%utf8-in-set-function))
+                      (declare (inline in-set-p))
+                      ,(ecase tier
+                         ((:avx512 :avx2) (%utf8-vector-loop fn-name tier invert-p width wbits))
+                         (:swar (%utf8-swar-loop fn-name invert-p))
+                         (:scalar nil))
+                      ,(%utf8-scan-until fn-name invert-p 'end)
+                      ,not-found-expr)))))
+     (define-tiered-dispatch ,name (sap start end cr)
+       :declarations ((declare (type sb-sys:system-area-pointer sap)
+                               (type fixnum start end)
+                               (type charset-run cr))))))
 
 (%define-utf8-run-scanner simd-find-utf8-run-start-sap nil -1)
 (%define-utf8-run-scanner simd-find-utf8-run-end-sap t end)
@@ -1680,128 +2337,157 @@ that does not belong to a UTF-8 character is in no set."
 ;; The vector part of the count is written by the functions below, when the
 ;; count is compiled.  The masks of a vector have a bit for each DELIM in it,
 ;; and for each place that is BYTE.  A line ends with BYTE if the place before
-;; its DELIM is BYTE, so the mask of BYTE is shifted by one place.  PREV is
-;; the last place of the vector before, which is the bit that is shifted in.
+;; its DELIM is BYTE, so the mask of BYTE is shifted by one lane.  PREV (or
+;; PREV-BYTE on :SWAR) is the last lane of the vector before, shifted in.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %eol-tally (width offset)
+  (defun %eol-tally (tier width offset)
     "The code that counts the vector of WIDTH bytes at I plus OFFSET."
     (declare (type (integer 1 64) width))
-    `(let* ((v (%load-8 sap (+ i ,offset)))
-            (nl (the (unsigned-byte ,width) (%mask-8= v delim-v)))
-            (hit (the (unsigned-byte ,width)
-                      (%mask-8= (%or-8 v fold-v) target))))
-       (incf all (fpopcount nl))
-       (incf matched
-             (fpopcount
-              (logand nl (logior (ldb (byte ,width 0) (ash hit 1))
-                                 prev))))
-       (setf prev (ash hit ,(- 1 width))))))
+    (if (eq tier :swar)
+        `(let* ((v (sb-sys:sap-ref-64 sap (+ i ,offset)))
+                (nl (the (unsigned-byte 64) (%mask-8=/tier :swar v delim-v)))
+                (hit (the (unsigned-byte 64)
+                          (%mask-8=/tier :swar (logior v fold-v) target)))
+                (shifted (logior (ldb (byte 64 0) (ash hit 8)) prev-byte)))
+           (declare (type (unsigned-byte 64) v nl hit shifted))
+           (incf all (fpopcount nl))
+           (incf matched (fpopcount (logand nl shifted)))
+           (setf prev-byte (ash hit -56)))
+        `(let* ((v (%load-8/tier ,tier sap (+ i ,offset)))
+                (nl (the (unsigned-byte ,width) (%mask-8=/tier ,tier v delim-v)))
+                (hit (the (unsigned-byte ,width)
+                          (%mask-8=/tier ,tier (%or-8/tier ,tier v fold-v) target))))
+           (incf all (fpopcount nl))
+           (incf matched
+                 (fpopcount
+                  (logand nl (logior (ldb (byte ,width 0) (ash hit 1))
+                                     prev))))
+           (setf prev (ash hit ,(- 1 width))))))
 
-(defmacro %count-eol-vectors ()
-  "Count the lines that end with BYTE, and all lines, in whole vectors of SAP
-from I on, if the build has vectors."
-  (let ((width (regex-simd-width 1)))
-    (when (plusp width)
-      `(let ((delim-v (%broadcast-8 delim))
-             (target (%broadcast-8 byte))
-             (fold-v (%broadcast-8 fold-bit)))
-         (loop while (<= (+ i ,(* 4 width)) end)
-               do ,@(loop for k below 4
-                          collect (%eol-tally width (* k width)))
-                  (incf i ,(* 4 width)))
-         (loop while (<= (+ i ,width) end)
-               do ,(%eol-tally width 0)
-                  (incf i ,width))))))
+  (defun %count-eol-vectors-form (tier)
+    (let ((width (tier-width tier)))
+      (when (plusp width)
+        `(let ((delim-v (%broadcast-8/tier ,tier delim))
+               (target (%broadcast-8/tier ,tier byte))
+               (fold-v (%broadcast-8/tier ,tier fold-bit))
+               ,@(when (eq tier :swar) '((prev-byte 0))))
+           ,@(when (eq tier :swar) '((declare (type (unsigned-byte 8) prev-byte))))
+           (loop while (<= (+ i ,(* 4 width)) end)
+                 do ,@(loop for k below 4
+                            collect (%eol-tally tier width (* k width)))
+                    (incf i ,(* 4 width)))
+           (loop while (<= (+ i ,width) end)
+                 do ,(%eol-tally tier width 0)
+                    (incf i ,width))
+           ,@(when (eq tier :swar) '((setf prev (ash prev-byte -7)))))))))
 
-(defun simd-count-eol-byte-lines-sap (sap start end byte fold delim)
-  "Count the lines in SAP[START..END), which are ended by DELIM, and those that
+(defmacro %define-count-eol-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-count-eol-byte-lines-sap tier)
+             collect
+             `(defun ,fn-name (sap start end byte fold delim)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (type (unsigned-byte 8) byte delim)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (when (>= start end)
+                  (return-from ,fn-name (values 0 0)))
+                (let ((i start)
+                      (matched 0)
+                      (all 0)
+                      ;; the last place was BYTE
+                      (prev 0)
+                      (fold-bit (if (and fold (<= 97 byte 122)) 32 0)))
+                  (declare (type fixnum i matched all)
+                           (type bit prev)
+                           (type (unsigned-byte 8) fold-bit))
+                  ,(%count-eol-vectors-form tier)
+                  (loop while (< i end)
+                        do (let ((b (sb-sys:sap-ref-8 sap i)))
+                             (cond ((= b delim)
+                                    (incf all)
+                                    (incf matched prev)
+                                    (setf prev 0))
+                                   (t (setf prev (if (= (logior b fold-bit) byte) 1 0)))))
+                           (incf i))
+                  (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
+                      (values matched all)
+                      (values (+ matched prev) (1+ all))))))))
+
+(%define-count-eol-tiers)
+
+(define-tiered-dispatch simd-count-eol-byte-lines-sap (sap start end byte fold delim)
+  :doc "Count the lines in SAP[START..END), which are ended by DELIM, and those that
 end with BYTE.  FOLD is true if BYTE may be in the other case, and then BYTE is
 a lowercase letter.  Return the ones that do and all."
-  (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum start end)
-           (type (unsigned-byte 8) byte delim)
-           (optimize (speed 3) (safety 0) (debug 0)))
-  (when (>= start end)
-    (return-from simd-count-eol-byte-lines-sap (values 0 0)))
-  (let ((i start)
-        (matched 0)
-        (all 0)
-        ;; the last place was BYTE
-        (prev 0)
-        (fold-bit (if (and fold (<= 97 byte 122)) 32 0)))
-    (declare (type fixnum i matched all)
-             (type bit prev)
-             (type (unsigned-byte 8) fold-bit))
-    (%count-eol-vectors)
-    (loop while (< i end)
-          do (let ((b (sb-sys:sap-ref-8 sap i)))
-               (cond ((= b delim)
-                      (incf all)
-                      (incf matched prev)
-                      (setf prev 0))
-                     (t (setf prev (if (= (logior b fold-bit) byte) 1 0)))))
-             (incf i))
-    (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
-        (values matched all)
-        (values (+ matched prev) (1+ all)))))
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start end)
+                          (type (unsigned-byte 8) byte delim))))
 
-(defmacro %run-mask (raw before k width)
-  "The places of RAW, a WIDTH-bit mask, that end a run of K ones.  BEFORE is the
+(defmacro %run-mask (raw before k wbits shift)
+  "The places of RAW, a WBITS-bit mask, that end a run of K ones.  BEFORE is the
 mask of the vector before."
   `(let ((run ,raw))
-     (declare (type (unsigned-byte ,width) run))
+     (declare (type (unsigned-byte ,wbits) run))
      (loop for j of-type (integer 1 8) from 1 below ,k
+           for bit-shift of-type (integer 1 63) = (ash j ,shift)
            do (setf run
                     (logand run
-                            (logior (ldb (byte ,width 0) (ash ,raw j))
-                                    (ash ,before (- j ,width))))))
+                            (logior (ldb (byte ,wbits 0) (ash ,raw bit-shift))
+                                    (ash ,before (- bit-shift ,wbits))))))
      run))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %cr-count-bindings (kind)
+  (defun %cr-count-bindings (tier kind)
     "The vectors that the counter of KIND needs, as bindings of a LET*."
     (let ((ranges (member kind '(:range :range2 :neg-range)))
           (lut (member kind '(:pos-lut :neg-lut))))
-      `((delim-v (%broadcast-8 delim))
+      `((delim-v (%broadcast-8/tier ,tier delim))
         ,@(when ranges
-            `((lo0-v (%broadcast-8 lo0))
-              (span0-v (%broadcast-8 span0))
-              (zero-v (%broadcast-8 0))))
+            `((lo0-v (%broadcast-8/tier ,tier lo0))
+              (span0-v (%broadcast-8/tier ,tier span0))
+              (zero-v (%broadcast-8/tier ,tier 0))))
         ,@(when (eq kind :range2)
-            `((lo1-v (%broadcast-8 lo1))
-              (span1-v (%broadcast-8 span1))))
+            `((lo1-v (%broadcast-8/tier ,tier lo1))
+              (span1-v (%broadcast-8/tier ,tier span1))))
         ,@(when (eq kind :neg-bytes2)
-            `((t0 (%broadcast-8 b0))
-              (t1 (%broadcast-8 b1))))
+            `((t0 (%broadcast-8/tier ,tier b0))
+              (t1 (%broadcast-8/tier ,tier b1))))
         ,@(when lut
             `((tables (sb-sys:vector-sap wide))
-              (low (%load-8 tables 0))
-              (high (%load-8 tables 64))
-              (nibble (%broadcast-8 15)))))))
+              (low (%load-8/tier ,tier tables 0))
+              (high (%load-8/tier ,tier tables 64))
+              (nibble (%broadcast-8/tier ,tier 15)))))))
 
-  (defun %cr-count-vector-step (kind width runs)
+  (defun %cr-count-vector-step (tier kind width runs)
     "The code that counts the vector of WIDTH bytes at I, and goes on.  A line
 that has a byte of the set is carried to its DELIM by adding the places that
 are not DELIM to the hits.  With RUNS the hits are the ends of the runs."
     (declare (type (integer 1 64) width))
-    (let ((wmask (if (= width 64) #xffffffffffffffff #xffffffff)))
+    (let* ((wbits (tier-mask-bits tier))
+           (shift (tier-lane-shift tier))
+           (wmask (ldb (byte wbits 0) -1)))
       `(progn
-         (let* ((v (%load-8 sap i))
-                (nl (the (unsigned-byte ,width) (%mask-8= v delim-v)))
-                (raw (the (unsigned-byte ,width)
-                          (%cr-match-mask
-                           ,kind v lo0-v span0-v lo1-v span1-v
+         (let* ((v (%load-8/tier ,tier sap i))
+                (nl (the (unsigned-byte ,wbits) (%mask-8=/tier ,tier v delim-v)))
+                (raw (the (unsigned-byte ,wbits)
+                          (%cr-match-mask/tier
+                           ,tier ,kind v lo0-v span0-v lo1-v span1-v
                            t0 t1 delim-v low high nibble zero-v)))
-                (hit ,(if runs
-                          `(%run-mask raw raw-before min-run ,width)
-                          'raw))
+                (hit ,(let ((h (if runs
+                                   `(%run-mask raw raw-before min-run ,wbits ,shift)
+                                   'raw)))
+                        (if (eq tier :swar)
+                            `(logandc2 ,h nl)
+                            h)))
                 ;; A carry runs from each hit up the bytes that
                 ;; are not newlines, and ends in the newline.
                 (quiet (logxor nl ,wmask))
                 (first (logand ,wmask (+ quiet hit)))
                 (sum (logand ,wmask (+ first carry))))
-           (declare (type (unsigned-byte ,width) nl raw hit quiet first sum))
+           (declare (type (unsigned-byte ,wbits) nl raw hit quiet first sum))
            (incf all (fpopcount nl))
            (incf matched (fpopcount (logand nl sum)))
            (setf carry (if (or (< first quiet) (< sum first))
@@ -1810,26 +2496,28 @@ are not DELIM to the hits.  With RUNS the hits are the ends of the runs."
            ,@(when runs '((setf raw-before raw))))
          (incf i ,width))))
 
-  (defun %cr-count-vectors (kind width runs)
+  (defun %cr-count-vectors (tier kind width runs)
     "The code that counts the lines in whole vectors from I on."
     (declare (type (integer 1 64) width))
     `(,@(if (member kind '(:pos-lut :neg-lut))
             '(sb-sys:with-pinned-objects (wide))
             '(progn))
-      (let* ,(%cr-count-bindings kind)
+      (let* ,(%cr-count-bindings tier kind)
         ,@(when (member kind '(:range :range2 :neg-range))
             '((declare (ignorable zero-v))))
         (loop while (<= (+ i ,width) end)
-              do ,@(rest (%cr-count-vector-step kind width runs))))))
+              do ,@(rest (%cr-count-vector-step tier kind width runs))))))
 
-  (defun %cr-count-open-run (width)
+  (defun %cr-count-open-run (tier width)
     "The code that sets RUN to the length of the run at the end of the last
 vector, which goes on into the bytes that are left."
     (declare (type (integer 1 64) width))
-    `(let ((open (logxor raw-before (ldb (byte ,width 0) -1))))
-       (setf run (if (zerop open)
-                     ,width
-                     (- ,width (integer-length open))))))
+    (let ((all-lanes (tier-all-lanes-mask tier))
+          (shift (tier-lane-shift tier)))
+      `(let ((open (logxor raw-before ,all-lanes)))
+         (setf run (if (zerop open)
+                       ,width
+                       (- ,width (ash (integer-length open) ,(- shift))))))))
 
   (defun %cr-count-scalar (kind runs)
     "The code that counts the lines in the bytes that are left, one at a
@@ -1851,49 +2539,91 @@ time."
                       ,@(when runs '((t (setf run 0))))))
               (incf i)))
 
-  (defun %gen-cr-count-form (kind width &optional runs)
+  (defun %cr-count-swar-syntax-mode (syntax-mode runs)
+    `(let ((delim-v (%broadcast-8/tier :swar delim)))
+       (declare (type (unsigned-byte 64) delim-v))
+       (loop while (<= (+ i 8) end)
+             do (let* ((v (sb-sys:sap-ref-64 sap i))
+                       (nl (%mask-8=/tier :swar v delim-v))
+                       (raw (%swar-utf8-syntax-ascii-mask ,syntax-mode v delim-v))
+                       (hit (logandc2 ,(if runs
+                                           '(%run-mask raw raw-before min-run 64 3)
+                                           'raw)
+                                      nl))
+                       (quiet (logxor nl #xFFFFFFFFFFFFFFFF))
+                       (first (logand #xFFFFFFFFFFFFFFFF (+ quiet hit)))
+                       (sum (logand #xFFFFFFFFFFFFFFFF (+ first carry))))
+                  (declare (type (unsigned-byte 64) v nl raw hit quiet first sum))
+                  (incf all (fpopcount nl))
+                  (incf matched (fpopcount (logand nl sum)))
+                  (setf carry (if (or (< first quiet) (< sum first)) 1 0))
+                  ,@(when runs '((setf raw-before raw))))
+                (incf i 8))
+       ,@(when runs (list (%cr-count-open-run :swar 8)))))
+
+  (defun %cr-count-swar-syntax (kind runs)
+    `(case (cr-swar-syntax cr)
+       ,@(if (eq kind :pos-lut)
+             `((:word  ,(%cr-count-swar-syntax-mode :word runs))
+               (:space ,(%cr-count-swar-syntax-mode :space runs)))
+             `((:not-word  ,(%cr-count-swar-syntax-mode :not-word runs))
+               (:not-space ,(%cr-count-swar-syntax-mode :not-space runs))))))
+
+  (defun %gen-cr-count-form (tier kind width &optional runs)
     "The body of a counter of the lines that have a byte of a CHARSET-RUN of
 KIND."
     (declare (type (integer 0 64) width))
-    `(let ((i start)
-           (matched 0)
-           (all 0)
-           ;; the line so far has had a byte of the run
-           (carry 0)
-           ,@(when runs '((raw-before 0) (run 0))))
-       (declare (type fixnum i matched all)
-                (type bit carry)
-                ,@(when runs '((type (unsigned-byte 64) raw-before)
-                               (type fixnum run))))
-       ,@(when (plusp width)
-           (list (%cr-count-vectors kind width runs)))
-       ;; the run that ends at the last vector goes on
-       ,@(when (and runs (plusp width))
-           (list (%cr-count-open-run width)))
-       ,(%cr-count-scalar kind runs)
-       (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
-           (values matched all)
-           (values (+ matched carry) (1+ all))))))
+    (let ((swar-lut-p (and (eq tier :swar) (member kind '(:pos-lut :neg-lut)))))
+      `(let ((i start)
+             (matched 0)
+             (all 0)
+             ;; the line so far has had a byte of the run
+             (carry 0)
+             ,@(when runs '((raw-before 0) (run 0))))
+         (declare (type fixnum i matched all)
+                  (type bit carry)
+                  ,@(when runs '((type (unsigned-byte 64) raw-before)
+                                 (type fixnum run))))
+         ,@(cond
+             (swar-lut-p
+              (list (%cr-count-swar-syntax kind runs)))
+             ((plusp width)
+              (append (list (%cr-count-vectors tier kind width runs))
+                      (when runs
+                        (list (%cr-count-open-run tier width))))))
+         ,(%cr-count-scalar kind runs)
+         (if (= (sb-sys:sap-ref-8 sap (1- end)) delim)
+             (values matched all)
+             (values (+ matched carry) (1+ all)))))))
 
 (defmacro %define-charset-counter (name runs documentation)
   "Define NAME, a counter of the lines of CHARSET-RUN CR that RUNS says: with a
 run of MIN-RUN bytes of it if true, else with one."
-  (let ((width (regex-simd-width 1)))
-    `(defun ,name (sap start end cr ,@(when runs '(min-run)))
-       ,documentation
-       (declare (type sb-sys:system-area-pointer sap)
-                (type fixnum start end)
-                (type charset-run cr)
-                ,@(when runs '((type (integer 2 8) min-run)))
-                (optimize (speed 3) (safety 0) (debug 0)))
-       (when (>= start end)
-         (return-from ,name (values 0 0)))
-       ,(%cr-kind-dispatch
-         (if runs
-             '(:range :range2 :pos-lut)
-             '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut))
-         (lambda (kind)
-           (%gen-cr-count-form kind width runs))))))
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for width = (tier-width tier)
+             for fn-name = (%tier-fn-name name tier)
+             collect
+             `(defun ,fn-name (sap start end cr ,@(when runs '(min-run)))
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (type charset-run cr)
+                         ,@(when runs '((type (integer 2 8) min-run)))
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (when (>= start end)
+                  (return-from ,fn-name (values 0 0)))
+                ,(%cr-kind-dispatch
+                  (if runs
+                      '(:range :range2 :pos-lut)
+                      '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut))
+                  (lambda (kind)
+                    (%gen-cr-count-form tier kind width runs)))))
+     (define-tiered-dispatch ,name (sap start end cr ,@(when runs '(min-run)))
+       :doc ,documentation
+       :declarations ((declare (type sb-sys:system-area-pointer sap)
+                               (type fixnum start end)
+                               (type charset-run cr)
+                               ,@(when runs '((type (integer 2 8) min-run))))))))
 
 (%define-charset-counter simd-count-charset-lines-sap nil
   "Count the lines in SAP[START..END) that have a byte of the CHARSET-RUN CR,
