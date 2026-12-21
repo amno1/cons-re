@@ -91,16 +91,16 @@ flowchart LR
 These are separate entry points rather than stages of the single-pattern search
 above, and `cons-grep` picks whichever one fits the pattern and options.
 
-The **lazy line DFA** (`make-line-dfa` and `dfa-search` in `regex-dfa.cl`) is
-built on demand from the Thompson NFA (`regex-nfa.cl`) and locates the next
-line in a buffer that may match. It scans in growing windows, splitting larger
+The "lazy line DFA" (`make-line-dfa` and `dfa-search` in `regex-dfa.cl`) is
+built on demand from the Thompson NFA (`regex-nfa.cl`) and locates the next line
+in a buffer that may match. It scans in growing windows, splitting larger
 windows into four newline-aligned lanes stepped side by side to hide table
 lookup latency. When a pattern contains an overlapping bounded repetition that
 would cause exponential DFA state blowup—such as `a.{0,30}x` or
-`(foo|bar).{0,20}(baz|qux)`—`make-line-dfa` routes directly to the **64-bit
-Glushkov NFA** (`make-glushkov-nfa` and `glushkov-search` in
-`regex-glushkov.cl`), and `dfa-search` also falls back to it automatically if
-the lazy DFA ever overflows its state table at run time.
+`(foo|bar).{0,20}(baz|qux)`, `make-line-dfa` routes directly to the 64-bit
+Glushkov NFA (`make-glushkov-nfa` and `glushkov-search` in `regex-glushkov.cl`),
+and `dfa-search` also falls back to it automatically if the lazy DFA ever
+overflows its state table at run time.
 
 The Glushkov NFA compiles up to 63 character positions directly from the syntax
 tree into a single unboxed 64-bit state word, using right-nested unrolling for
@@ -113,19 +113,20 @@ DFA, it steps four line-aligned lanes in lockstep on larger windows, uses an
 optional SIMD prefilter when the state is empty, and is immutable so worker
 threads share it by pointer through `fork-line-dfa`.
 
-For simpler patterns, the library skips automata altogether. **Line counters**
-(`make-line-counter` in `regex-simd.cl`) count matching lines directly with
-SIMD or SWAR when the regexp is a single character-set run, a bounded or
-unbounded character-set run such as `[[:digit:]]{4}` or `[0-9]{2,6}`, or a
-single byte at the end of a line. When every match ends with the same string,
-the **suffix check** (`regex-suffix.cl`) locates that string and reads
-backwards from it with a reverse DFA instead of trying every position on the
-line forward; it tracks how many lines it rules out and backs off temporarily
-if it stops paying for itself. Finally, **string sets** (`make-string-set`,
-`make-regexp-string-set`, and `string-set-next` in `regex-set.cl`) match many
-fixed strings at once through an Aho-Corasick automaton with six-lane scanning,
-handing medium-sized literal sets off to the sixteen-bucket fat Teddy scanner
-in `regex-teddy.cl`.
+For simpler patterns, the library skips automata altogether. Line counters
+(`make-line-counter` in `regex-simd.cl`) count matching lines directly with SIMD
+or SWAR when the regexp is a single character-set run, a bounded or unbounded
+character-set run such as `[[:digit:]]{4}` or `[0-9]{2,6}`, or a single byte at
+the end of a line. When every match ends with the same string, the suffix check
+(`regex-suffix.cl`) locates that string and reads backwards from it with a
+reverse DFA instead of trying every position on the line forward; it tracks how
+many lines it rules out and backs off temporarily if it stops paying for
+itself. Finally, string sets (`make-string-set`, `make-regexp-string-set`,
+and `string-set-next` in `regex-set.cl`) match many fixed strings at once
+through an Aho-Corasick automaton with six-lane scanning, handing medium-sized
+literal sets off to the sixteen-bucket fat Teddy scanner in `regex-teddy.cl`.
+
+## The reason for complexity
 
 Sed and Grep have different needs from a regex engine. Serving both is the main
 reason for the complexity and results in basically two different engines under
@@ -160,7 +161,7 @@ captures, and POSIX longest-match semantics, alongside the SIMD byte kernels
 paths.
 
 The glue between is a syntax tree which acts as an intermediate representation
-(IR). I would definitely like to skip it—if someone has a suggestion for how,
+(IR). I would definitely like to skip it; if someone has a suggestion for how,
 let me know.
 
 There is no dedicated AST struct or file for it. The syntax tree is just nested
@@ -175,26 +176,28 @@ bytecode directly in one pass and skip the tree. The tree is kept because one
 parsed pattern feeds several different backends, some of them lazily long after
 `compile-regexp` returns:
 
-* Dialect isolation happens once: all BRE vs. ERE vs. `--posix` rules (backslash
-escaping, anchor context, interval syntax, and GNU extensions) are resolved in
-`regex-parse.cl`, so nothing downstream has to care which syntax the user
-typed.
-* Multiple engines compile from the same tree. `regex-compile.cl` lowers
-`re-ast` into 32-bit VM bytecode and `%lead-run`; `regex-nfa.cl` compiles
-`re-ast` into the Thompson NFA; `regex-glushkov.cl` compiles `re-ast` via
-Berry–Sethi with right-nested `{m,n}` unrolling; and `regex-set.cl` inspects
-`re-ast` (`unwrap-top-alt`) to extract multi-literal string sets. None of the
-bulk scanners (`line-dfa`, Glushkov, `string-set`) are built during
-`compile-regexp` unless the caller asks for them, so keeping `re-ast` avoids
-re-parsing the pattern string.
-* Tree transforms and structural analysis are trivial on s-expressions and ugly
-on bytecode. Reversing a pattern for backward DFAs (`%reversed` in
-`regex-nfa.cl`) is a ten-line recursive walk over `re-ast`. The same goes for
-`first-set`, `:literal` / `:lead-cs-literal` / `:teddy` prefilters,
-`required-codes`, `build-eol-suffix`, `%set-run-counter`, `regexp-repeats-p`,
-`regexp-every-line-p`, and `glushkov-preferred-p`. Recovering nested
-alternations, bounded repeats, or reversed sequences from flattened VM jumps
-and counter opcodes would be more code and more fragile.
+- Dialect isolation happens once: all BRE vs. ERE vs. `--posix` rules (backslash
+  escaping, anchor context, interval syntax, and GNU extensions) are resolved in
+  `regex-parse.cl`, so nothing downstream has to care which syntax the user
+  typed.
+
+- Multiple engines compile from the same tree. `regex-compile.cl` lowers
+  `re-ast` into 32-bit VM bytecode and `%lead-run`; `regex-nfa.cl` compiles
+  `re-ast` into the Thompson NFA; `regex-glushkov.cl` compiles `re-ast` via
+  Berry–Sethi with right-nested `{m,n}` unrolling; and `regex-set.cl` inspects
+  `re-ast` (`unwrap-top-alt`) to extract multi-literal string sets. None of the
+  bulk scanners (`line-dfa`, Glushkov, `string-set`) are built during
+  `compile-regexp` unless the caller asks for them, so keeping `re-ast` avoids
+  re-parsing the pattern string.
+
+- Tree transforms and structural analysis are trivial on s-expressions and ugly
+  on bytecode. Reversing a pattern for backward DFAs (`%reversed` in
+  `regex-nfa.cl`) is a ten-line recursive walk over `re-ast`. The same goes for
+  `first-set`, `:literal` / `:lead-cs-literal` / `:teddy` prefilters,
+  `required-codes`, `build-eol-suffix`, `%set-run-counter`, `regexp-repeats-p`,
+  `regexp-every-line-p`, and `glushkov-preferred-p`. Recovering nested
+  alternations, bounded repeats, or reversed sequences from flattened VM jumps
+  and counter opcodes would be more code and more fragile.
 
 In short, `re-ast` is the shared IR of the library. It is relatively small to
 build (plain cons cells), cheap to keep on `compiled-regexp`, and keeps the VM,
@@ -234,7 +237,8 @@ transliteration, bit-parallel leading-charset run filtering
 (`utf8-valid-end` and `utf8-valid-sap-p`, with ASCII fast-skip),
 `prefilter-candidate-sap`, and the line counters. Every kernel emits all
 compiled tiers (`:avx512`, `:avx2`, `:swar`, `:scalar`) at compile time (a place
-where Lisp macros come in handy). The dispatch is done at run time via CPUID.
+where Lisp macros come in handy). The dispatch is done at run time after CPUID
+probe.
 
 On x86-64 Linux, `regex-jit.cl` emits native machine code directly into
 executable pages and invokes it through a custom SBCL VOP. `regex-vm.cl`
@@ -285,6 +289,6 @@ variables without call overhead or heap allocation.
 
 The `tests/` directory contains one test file per subsystem. Rather than
 checking only a handful of fixed examples, the suite compares engines against
-each other—DFA against VM, prefiltered search against unprefiltered search, and
+each other: DFA against VM, prefiltered search against unprefiltered search, and
 AVX-512, AVX2, and SWAR kernels against the scalar reference—across thousands of
 generated patterns and inputs.
