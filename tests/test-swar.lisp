@@ -543,6 +543,59 @@
                                             sb-alien:unsigned-long))
            ptr psize))))))
 
+(defun check-lead-byte (tiers)
+  ;; Arbitrary lead-min (17, 20, 63, 64, 65, 130) across chunk boundaries (63/64,
+  ;; 127/128, tail) and arbitrary :pos-lut sets ([aeiou], [0-9a-fA-F_], [.,;:!?]).
+  (flet ((check-pat (pat fill-ch run-ch target-ch lead-min positions)
+           (let* ((re (compile-regexp pat :dialect :ere :utf8 t))
+                  (pf (re-prefilter re)))
+             (check (list 'lead-pf-kind pat) (and pf (cons-re::pf-kind pf)) :lead-cs-literal)
+             (dolist (pos positions)
+               (let* ((len (+ pos 40))
+                      (exact-buf (make-array len :element-type '(unsigned-byte 8)
+                                                 :initial-element (char-code fill-ch)))
+                      (short-buf (make-array len :element-type '(unsigned-byte 8)
+                                                 :initial-element (char-code fill-ch))))
+                 ;; Exact hit: run of lead-min ending at pos, target-ch at pos
+                 (loop for k from (- pos lead-min) below pos
+                       do (setf (aref exact-buf k) (char-code run-ch)))
+                 (setf (aref exact-buf pos) (char-code target-ch))
+                 ;; Near-miss: run of lead-min - 1 ending at pos, target-ch at pos
+                 (loop for k from (- pos (1- lead-min)) below pos
+                       do (setf (aref short-buf k) (char-code run-ch)))
+                 (setf (aref short-buf pos) (char-code target-ch))
+                 (dolist (pair (list (cons 'hit exact-buf) (cons 'miss short-buf)))
+                   (let ((buf (cdr pair))
+                         (tag (car pair)))
+                     (sb-sys:with-pinned-objects (buf)
+                       (let* ((sap (sb-sys:vector-sap buf))
+                              (want (with-tier :scalar
+                                      (cons-re::simd-find-lead-byte-sap-forward
+                                       sap lead-min len (char-code target-ch) nil lead-min pf))))
+                         (check (list 'lead-exact pat tag pos)
+                                want (if (eq tag 'hit) pos -1))
+                         (dolist (tier tiers)
+                           (check (list 'lead-tier pat tier tag pos)
+                                  (with-tier tier
+                                    (cons-re::simd-find-lead-byte-sap-forward
+                                     sap lead-min len (char-code target-ch) nil lead-min pf))
+                                  want)))))))))))
+    (dolist (k '(17 20 63 64 65 130))
+      (let ((positions (list k (+ k 1) (+ k 31) (+ k 32) (+ k 63) (+ k 64)
+                             (+ k 65) (+ k 127) (+ k 128))))
+        (check-pat (format nil "[a-z]{~D}:" k) #\0 #\a #\: k positions)))
+    ;; :pos-lut sets (arbitrary scattered charsets) with lead-min = 1, 5, 20, 70
+    (dolist (spec '(("[aeiou]" #\x #\e #\:)
+                    ("[0-9a-fA-F_]" #\z #\f #\:)
+                    ("[.,;:!?]" #\a #\; #\X)))
+      (destructuring-bind (cs fill-ch run-ch target-ch) spec
+        (dolist (k '(1 5 20 70))
+          (check-pat (if (= k 1)
+                         (format nil "~A{1,2}~C" cs target-ch)
+                         (format nil "~A{~D}~C" cs k target-ch))
+                     fill-ch run-ch target-ch k
+                     (list k (+ k 7) (+ k 32) (+ k 63) (+ k 64))))))))
+
 (defun check-tier-detection ()
   (check 'default-tier-is-member (not (null (member (detect-simd-tier) (compiled-tiers)))) t)
   (let ((saved *simd-tier*))
@@ -561,5 +614,6 @@
   (check-charset-and-utf8-runs tiers)
   (check-teddy-and-set tiers)
   (check-utf8-valid tiers)
+  (check-lead-byte tiers)
   (format t "~d checks, ~d wrong~%" *checks* *wrong*)
   (sb-ext:exit :code (if (zerop *wrong*) 0 1)))
