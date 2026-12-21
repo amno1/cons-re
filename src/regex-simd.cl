@@ -2343,255 +2343,269 @@ specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
                         (return-from ,fn-name (the fixnum (+ i (the (mod 32) (ftzcnt cands))))))))))
               (incf i 32)))
 
+  (defun %lead-doubling-forms (p rem-zero-p)
+    "The forms that narrow R to the ends of long enough runs, by doubling P
+times and then by the remainder unless REM-ZERO-P."
+    `(,@(loop for m from 0 below p
+              for step = (ash 1 m)
+              collect `(setf r (logand r (ldb (byte 64 0) (ash r ,step)))))
+      ,@(unless rem-zero-p
+          '((setf r (logand r (ldb (byte 64 0)
+                                   (ash r (the (integer 1 15) lm-rem)))))))))
+
+  (defun %swar-lead-set-words (kind)
+    "The forms that gather into CS which of the 32 bytes at I are in the
+leading set of KIND, one word at a time."
+    (loop for off from 0 below 32 by 8
+          for bits = `(pack8 ,(%lead-cs-mask-expr :swar kind))
+          collect `(let ((v (sb-sys:sap-ref-64
+                             sap ,(if (zerop off) 'i `(+ i ,off)))))
+                     (declare (type (unsigned-byte 64) v))
+                     (setf cs ,(if (zerop off)
+                                   bits
+                                   `(logior cs (ash ,bits ,off)))))))
+
+  (defun %swar-lead-target-words ()
+    "The forms that gather into X32 which of the 32 bytes at I are the byte
+searched for."
+    (loop for off from 0 below 32 by 8
+          for at = (if (zerop off) 'i `(+ i ,off))
+          for bits = `(pack8 (%mask-8=/tier
+                              :swar
+                              (logior (sb-sys:sap-ref-64 sap ,at) fold-v)
+                              target))
+          collect `(setf x32 ,(if (zerop off)
+                                  bits
+                                  `(logior x32 (ash ,bits ,off))))))
+
+  (defun %swar-lead-candidates (fn-name)
+    "Look for the target byte among the run ends in R32, and return the first."
+    `(let ((x32 0))
+       (declare (type (unsigned-byte 32) x32))
+       ,@(%swar-lead-target-words)
+       (let ((cands (logand x32 r32)))
+         (declare (type (unsigned-byte 32) cands))
+         (when (plusp cands)
+           (return-from ,fn-name
+             (the fixnum (+ i (the (mod 32) (ftzcnt cands)))))))))
+
   (defun %emit-lead-swar-loop (fn-name kind p rem-zero-p)
     "Emit a straight-line 32-byte batched single-u64 prev-carry doubling loop
 for :SWAR, specialized on P = floor(log2(LEAD-MIN)) and REM-ZERO-P."
     `(loop while (<= (+ i 32) end)
            do (let ((cs 0))
                 (declare (type (unsigned-byte 32) cs))
-                (let ((v (sb-sys:sap-ref-64 sap i)))
-                  (declare (type (unsigned-byte 64) v))
-                  (setf cs (pack8 ,(%lead-cs-mask-expr :swar kind))))
-                (let ((v (sb-sys:sap-ref-64 sap (+ i 8))))
-                  (declare (type (unsigned-byte 64) v))
-                  (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 8))))
-                (let ((v (sb-sys:sap-ref-64 sap (+ i 16))))
-                  (declare (type (unsigned-byte 64) v))
-                  (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 16))))
-                (let ((v (sb-sys:sap-ref-64 sap (+ i 24))))
-                  (declare (type (unsigned-byte 64) v))
-                  (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 24))))
+                ,@(%swar-lead-set-words kind)
                 (let ((r (logior (ldb (byte 64 0) (ash cs 32)) prev)))
                   (declare (type (unsigned-byte 64) r))
                   (setf prev cs)
-                  ,@(loop for m from 0 below p
-                          for step = (ash 1 m)
-                          collect `(setf r (logand r (ldb (byte 64 0) (ash r ,step)))))
-                  ,@(unless rem-zero-p
-                      `((setf r (logand r (ldb (byte 64 0) (ash r (the (integer 1 15) lm-rem)))))))
+                  ,@(%lead-doubling-forms p rem-zero-p)
                   (let ((r32 (ldb (byte 32 31) r)))
                     (declare (type (unsigned-byte 32) r32))
                     (when (plusp r32)
-                      (let ((x32 0))
-                        (declare (type (unsigned-byte 32) x32))
-                        (setf x32 (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap i) fold-v) target)))
-                        (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 8)) fold-v) target)) 8)))
-                        (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 16)) fold-v) target)) 16)))
-                        (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 24)) fold-v) target)) 24)))
-                        (let ((cands (logand x32 r32)))
-                          (declare (type (unsigned-byte 32) cands))
-                          (when (plusp cands)
-                            (return-from ,fn-name (the fixnum (+ i (the (mod 32) (ftzcnt cands))))))))))))
+                      ,(%swar-lead-candidates fn-name)))))
               (incf i 32)))
+
+  (defun %lead-short-path (fn-name kind width emit)
+    "The search for a short LEAD-MIN, where the last WIDTH bits of the set are
+carried from block to block in PREV.  EMIT makes the loop for one doubling
+count."
+    `(let* ((lm-p (the (integer 0 5) (1- (integer-length lead-min))))
+            (lm-rem (the (integer 0 ,(1- (floor width 2)))
+                         (- lead-min (the fixnum (ash 1 lm-p)))))
+            (prev 0))
+       (declare (type (integer 0 5) lm-p)
+                (type (integer 0 ,(1- (floor width 2))) lm-rem)
+                (type (unsigned-byte ,width) prev))
+       (loop for d of-type fixnum from 1 to lead-min
+             when (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
+               do (setf prev (logior prev
+                                     (the (unsigned-byte ,width)
+                                          (ash 1 (the (mod ,width)
+                                                      (- ,width d)))))))
+       (ecase lm-p
+         (0 ,(funcall emit fn-name kind 0 t))
+         ,@(loop for p from 1 to (if (= width 64) 5 4)
+                 collect `(,p (if (zerop lm-rem)
+                                  ,(funcall emit fn-name kind p t)
+                                  ,(funcall emit fn-name kind p nil))))
+         ,@(when (= width 32)
+             `((5 ,(funcall emit fn-name kind 5 t)))))))
+
+  (defun %lead-cross-run (width bindings vars tail)
+    "Check the positions of this block that a run coming in from the last one
+makes long enough.  CROSS-R gets their bits; BINDINGS, VARS and TAIL are what
+the caller does with them."
+    (let ((top (1- width))
+          (all (1- (ash 1 width)))
+          (word `(unsigned-byte ,width)))
+      `(let* ((lead-run (if (zerop inv)
+                            ,width
+                            (the (mod ,width) (ftzcnt inv))))
+              (lo-j (the fixnum (- lead-min run-len))))
+         (declare (type fixnum lead-run lo-j))
+         (when (and (<= lo-j ,top) (<= lo-j lead-run))
+           (let* ((hi-j (the fixnum (min ,top lead-run)))
+                  (hi-mask (if (= hi-j ,top)
+                               ,all
+                               (1- (the ,word
+                                        (ash 1 (the (integer 1 ,width)
+                                                    (1+ hi-j)))))))
+                  (lo-mask (if (<= lo-j 0)
+                               0
+                               (1- (the ,word
+                                        (ash 1 (the (mod ,width) lo-j))))))
+                  (cross-r (logandc2 hi-mask lo-mask))
+                  ,@bindings)
+             (declare (type fixnum hi-j)
+                      (type ,word hi-mask lo-mask cross-r ,@vars))
+             ,@tail)))))
+
+  (defun %lead-next-run (width)
+    "The form that sets RUN-LEN to the run at the end of a WIDTH byte block."
+    `(setf run-len (if (zerop inv)
+                       (the fixnum (+ run-len ,width))
+                       (the fixnum (- ,width (integer-length inv))))))
+
+  (defun %lead-long-path (width step)
+    "The search for a long LEAD-MIN, which only counts the run and looks for the
+target once it is long enough.  STEP handles WIDTH bytes."
+    `(progn
+       (setf run-len 0)
+       (loop for d of-type fixnum from 1 to lead-min
+             while (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
+             do (incf run-len))
+       (loop while (<= (+ i ,width) end)
+             do ,step
+                (incf i ,width))))
+
+  (defun %lead-vector-step (fn-name kind tier width)
+    "One WIDTH byte block of the long path for a vector TIER."
+    `(let* ((v (%load-8/tier ,tier sap i))
+            (cs (the (unsigned-byte ,width) ,(%lead-cs-mask-expr tier kind)))
+            (inv (logxor cs ,(1- (ash 1 width)))))
+       (declare (type (unsigned-byte ,width) cs inv))
+       (when (plusp run-len)
+         ,(%lead-cross-run
+           width
+           `((x-mask (the (unsigned-byte ,width)
+                          (%mask-8=/tier ,tier
+                                         (%or-8/tier ,tier v fold-v)
+                                         target)))
+             (cands (logand x-mask cross-r)))
+           '(x-mask cands)
+           `((when (plusp cands)
+               (return-from ,fn-name
+                 (the fixnum (+ i (the (mod ,width) (ftzcnt cands)))))))))
+       ,(%lead-next-run width)))
 
   (defun %lead-bitpar-avx512 (fn-name kind)
     (%wrap-pos-lut-pin
      kind
      `(let* (,@(%lead-cs-bindings :avx512 kind))
-        (declare ,@(when (member kind '(:range :range2)) '((ignorable zero-v))))
+        (declare ,@(when (member kind '(:range :range2))
+                     '((ignorable zero-v))))
+        ;; The short path is exact and branchless for 1 <= lead-min <= 63.
         (if (< lead-min 64)
-            ;; Exact branchless prev-carry doubling for 1 <= lead-min <= 63 (zero false positives)
-            (let* ((lm-p (the (integer 0 5) (1- (integer-length lead-min))))
-                   (lm-rem (the (integer 0 31) (- lead-min (the fixnum (ash 1 lm-p)))))
-                   (prev 0))
-              (declare (type (integer 0 5) lm-p)
-                       (type (integer 0 31) lm-rem)
-                       (type (unsigned-byte 64) prev))
-              (loop for d of-type fixnum from 1 to lead-min
-                    when (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                      do (setf prev (logior prev
-                                            (the (unsigned-byte 64)
-                                                 (ash 1 (the (mod 64) (- 64 d)))))))
-              (ecase lm-p
-                (0 ,(%emit-lead-avx512-loop fn-name kind 0 t))
-                ,@(loop for p from 1 to 5
-                        collect `(,p (if (zerop lm-rem)
-                                         ,(%emit-lead-avx512-loop fn-name kind p t)
-                                         ,(%emit-lead-avx512-loop fn-name kind p nil))))))
-            ;; Long-run path (lead-min >= 64): zero doubling, skip target check unless run hits lead-min
-            (progn
-              (setf run-len 0)
-              (loop for d of-type fixnum from 1 to lead-min
-                    while (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                    do (incf run-len))
-              (loop while (<= (+ i 64) end)
-                    do (let* ((v (%load-8/tier :avx512 sap i))
-                              (cs (the (unsigned-byte 64) ,(%lead-cs-mask-expr :avx512 kind)))
-                              (inv (logxor cs #xffffffffffffffff)))
-                         (declare (type (unsigned-byte 64) cs inv))
-                         (when (plusp run-len)
-                           (let* ((lead-run (if (zerop inv) 64 (the (mod 64) (ftzcnt inv))))
-                                  (lo-j (the fixnum (- lead-min run-len))))
-                             (declare (type fixnum lead-run lo-j))
-                             (when (and (<= lo-j 63) (<= lo-j lead-run))
-                               (let* ((hi-j (the fixnum (min 63 lead-run)))
-                                      (hi-mask (if (= hi-j 63)
-                                                   #xffffffffffffffff
-                                                   (1- (the (unsigned-byte 64)
-                                                            (ash 1 (the (integer 1 64) (1+ hi-j)))))))
-                                      (lo-mask (if (<= lo-j 0)
-                                                   0
-                                                   (1- (the (unsigned-byte 64)
-                                                            (ash 1 (the (mod 64) lo-j))))))
-                                      (cross-r (logandc2 hi-mask lo-mask))
-                                      (x-mask (the (unsigned-byte 64)
-                                                   (%mask-8=/tier :avx512
-                                                                  (%or-8/tier :avx512 v fold-v)
-                                                                  target)))
-                                      (cands (logand x-mask cross-r)))
-                                 (declare (type fixnum hi-j)
-                                          (type (unsigned-byte 64) hi-mask lo-mask cross-r x-mask cands))
-                                 (when (plusp cands)
-                                   (return-from ,fn-name (the fixnum (+ i (the (mod 64) (ftzcnt cands))))))))))
-                         (setf run-len (if (zerop inv)
-                                           (the fixnum (+ run-len 64))
-                                           (the fixnum (- 64 (integer-length inv))))))
-                       (incf i 64)))))))
+            ,(%lead-short-path fn-name kind 64 #'%emit-lead-avx512-loop)
+            ,(%lead-long-path
+              64 (%lead-vector-step fn-name kind :avx512 64))))))
 
   (defun %lead-bitpar-avx2 (fn-name kind)
     (%wrap-pos-lut-pin
      kind
      `(let* (,@(%lead-cs-bindings :avx2 kind))
-        (declare ,@(when (member kind '(:range :range2)) '((ignorable zero-v))))
+        (declare ,@(when (member kind '(:range :range2))
+                     '((ignorable zero-v))))
+        ;; The short path is exact and branchless for 1 <= lead-min <= 32.
         (if (<= lead-min 32)
-            ;; Exact branchless single-u64 prev-carry doubling for 1 <= lead-min <= 32
-            (let* ((lm-p (the (integer 0 5) (1- (integer-length lead-min))))
-                   (lm-rem (the (integer 0 15) (- lead-min (the fixnum (ash 1 lm-p)))))
-                   (prev 0))
-              (declare (type (integer 0 5) lm-p)
-                       (type (integer 0 15) lm-rem)
-                       (type (unsigned-byte 32) prev))
-              (loop for d of-type fixnum from 1 to lead-min
-                    when (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                      do (setf prev (logior prev
-                                            (the (unsigned-byte 32)
-                                                 (ash 1 (the (mod 32) (- 32 d)))))))
-              (ecase lm-p
-                (0 ,(%emit-lead-avx2-loop fn-name kind 0 t))
-                ,@(loop for p from 1 to 4
-                        collect `(,p (if (zerop lm-rem)
-                                         ,(%emit-lead-avx2-loop fn-name kind p t)
-                                         ,(%emit-lead-avx2-loop fn-name kind p nil))))
-                (5 ,(%emit-lead-avx2-loop fn-name kind 5 t))))
-            (progn
-              (setf run-len 0)
-              (loop for d of-type fixnum from 1 to lead-min
-                    while (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                    do (incf run-len))
-              (loop while (<= (+ i 32) end)
-                    do (let* ((v (%load-8/tier :avx2 sap i))
-                              (cs (the (unsigned-byte 32) ,(%lead-cs-mask-expr :avx2 kind)))
-                              (inv (logxor cs #xffffffff)))
-                         (declare (type (unsigned-byte 32) cs inv))
-                         (when (plusp run-len)
-                           (let* ((lead-run (if (zerop inv) 32 (the (mod 32) (ftzcnt inv))))
-                                  (lo-j (the fixnum (- lead-min run-len))))
-                             (declare (type fixnum lead-run lo-j))
-                             (when (and (<= lo-j 31) (<= lo-j lead-run))
-                               (let* ((hi-j (the fixnum (min 31 lead-run)))
-                                      (hi-mask (if (= hi-j 31)
-                                                   #xffffffff
-                                                   (1- (the (unsigned-byte 32)
-                                                            (ash 1 (the (integer 1 32) (1+ hi-j)))))))
-                                      (lo-mask (if (<= lo-j 0)
-                                                   0
-                                                   (1- (the (unsigned-byte 32)
-                                                            (ash 1 (the (mod 32) lo-j))))))
-                                      (cross-r (logandc2 hi-mask lo-mask))
-                                      (x-mask (the (unsigned-byte 32)
-                                                   (%mask-8=/tier :avx2
-                                                                  (%or-8/tier :avx2 v fold-v)
-                                                                  target)))
-                                      (cands (logand x-mask cross-r)))
-                                 (declare (type fixnum hi-j)
-                                          (type (unsigned-byte 32) hi-mask lo-mask cross-r x-mask cands))
-                                 (when (plusp cands)
-                                   (return-from ,fn-name (the fixnum (+ i (the (mod 32) (ftzcnt cands))))))))))
-                         (setf run-len (if (zerop inv)
-                                           (the fixnum (+ run-len 32))
-                                           (the fixnum (- 32 (integer-length inv))))))
-                       (incf i 32)))))))
+            ,(%lead-short-path fn-name kind 32 #'%emit-lead-avx2-loop)
+            ,(%lead-long-path 32 (%lead-vector-step fn-name kind :avx2 32))))))
+
+  (defun %lead-swar-step (fn-name kind)
+    "One 32 byte block of the long path for :SWAR."
+    `(let ((cs 0))
+       (declare (type (unsigned-byte 32) cs))
+       ,@(%swar-lead-set-words kind)
+       (let ((inv (logxor cs #xffffffff)))
+         (declare (type (unsigned-byte 32) inv))
+         (when (plusp run-len)
+           ,(%lead-cross-run
+             32
+             '((x32 0))
+             '(x32)
+             `(,@(%swar-lead-target-words)
+               (let ((cands (logand x32 cross-r)))
+                 (declare (type (unsigned-byte 32) cands))
+                 (when (plusp cands)
+                   (return-from ,fn-name
+                     (the fixnum (+ i (the (mod 32) (ftzcnt cands))))))))))
+         ,(%lead-next-run 32))))
 
   (defun %lead-bitpar-swar (fn-name kind)
     "32-byte (4-word) batched SWAR bit-parallel leading-charset filter:
 single-u64 prev-carry for 1 <= LEAD-MIN <= 32, run-len/lead-run for > 32."
     `(let* (,@(%lead-cs-bindings :swar kind))
-       (declare ,@(when (member kind '(:range :range2)) '((ignorable zero-v))))
+       (declare ,@(when (member kind '(:range :range2))
+                    '((ignorable zero-v))))
        (flet ((pack8 (m)
                 (declare (type (unsigned-byte 64) m))
                 (ash (ldb (byte 64 0) (* m #x0002040810204081)) -56)))
          (declare (inline pack8))
          (if (<= lead-min 32)
-             (let* ((lm-p (the (integer 0 5) (1- (integer-length lead-min))))
-                    (lm-rem (the (integer 0 15) (- lead-min (the fixnum (ash 1 lm-p)))))
-                    (prev 0))
-               (declare (type (integer 0 5) lm-p)
-                        (type (integer 0 15) lm-rem)
-                        (type (unsigned-byte 32) prev))
-               (loop for d of-type fixnum from 1 to lead-min
-                     when (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                       do (setf prev (logior prev
-                                             (the (unsigned-byte 32)
-                                                  (ash 1 (the (mod 32) (- 32 d)))))))
-               (ecase lm-p
-                 (0 ,(%emit-lead-swar-loop fn-name kind 0 t))
-                 ,@(loop for p from 1 to 4
-                         collect `(,p (if (zerop lm-rem)
-                                          ,(%emit-lead-swar-loop fn-name kind p t)
-                                          ,(%emit-lead-swar-loop fn-name kind p nil))))
-                 (5 ,(%emit-lead-swar-loop fn-name kind 5 t))))
-             (progn
-               (setf run-len 0)
-               (loop for d of-type fixnum from 1 to lead-min
-                     while (in-lead-p (sb-sys:sap-ref-8 sap (- start d)))
-                     do (incf run-len))
-               (loop while (<= (+ i 32) end)
-                     do (let ((cs 0))
-                          (declare (type (unsigned-byte 32) cs))
-                          (let ((v (sb-sys:sap-ref-64 sap i)))
-                            (declare (type (unsigned-byte 64) v))
-                            (setf cs (pack8 ,(%lead-cs-mask-expr :swar kind))))
-                          (let ((v (sb-sys:sap-ref-64 sap (+ i 8))))
-                            (declare (type (unsigned-byte 64) v))
-                            (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 8))))
-                          (let ((v (sb-sys:sap-ref-64 sap (+ i 16))))
-                            (declare (type (unsigned-byte 64) v))
-                            (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 16))))
-                          (let ((v (sb-sys:sap-ref-64 sap (+ i 24))))
-                            (declare (type (unsigned-byte 64) v))
-                            (setf cs (logior cs (ash (pack8 ,(%lead-cs-mask-expr :swar kind)) 24))))
-                          (let ((inv (logxor cs #xffffffff)))
-                            (declare (type (unsigned-byte 32) inv))
-                            (when (plusp run-len)
-                              (let* ((lead-run (if (zerop inv) 32 (the (mod 32) (ftzcnt inv))))
-                                     (lo-j (the fixnum (- lead-min run-len))))
-                                (declare (type fixnum lead-run lo-j))
-                                (when (and (<= lo-j 31) (<= lo-j lead-run))
-                                  (let* ((hi-j (the fixnum (min 31 lead-run)))
-                                         (hi-mask (if (= hi-j 31)
-                                                      #xffffffff
-                                                      (1- (the (unsigned-byte 32)
-                                                               (ash 1 (the (integer 1 32) (1+ hi-j)))))))
-                                         (lo-mask (if (<= lo-j 0)
-                                                      0
-                                                      (1- (the (unsigned-byte 32)
-                                                               (ash 1 (the (mod 32) lo-j))))))
-                                         (cross-r (logandc2 hi-mask lo-mask))
-                                         (x32 0))
-                                    (declare (type fixnum hi-j)
-                                             (type (unsigned-byte 32) hi-mask lo-mask cross-r x32))
-                                    (setf x32 (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap i) fold-v) target)))
-                                    (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 8)) fold-v) target)) 8)))
-                                    (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 16)) fold-v) target)) 16)))
-                                    (setf x32 (logior x32 (ash (pack8 (%mask-8=/tier :swar (logior (sb-sys:sap-ref-64 sap (+ i 24)) fold-v) target)) 24)))
-                                    (let ((cands (logand x32 cross-r)))
-                                      (declare (type (unsigned-byte 32) cands))
-                                      (when (plusp cands)
-                                        (return-from ,fn-name (the fixnum (+ i (the (mod 32) (ftzcnt cands)))))))))))
-                            (setf run-len (if (zerop inv)
-                                              (the fixnum (+ run-len 32))
-                                              (the fixnum (- 32 (integer-length inv)))))))
-                        (incf i 32)))))))
+             ,(%lead-short-path fn-name kind 32 #'%emit-lead-swar-loop)
+             ,(%lead-long-path 32 (%lead-swar-step fn-name kind))))))
+
+  (defun %lead-fail-position-form ()
+    "The form for the last byte before INDEX that is not in the leading set, or
+-1 if the LEAD-MIN bytes there all are."
+    '(if (>= lo-chk index)
+      -1
+      (if cs-tbl
+          (%swar-verify-cs-tbl sap lo-chk index cs-tbl)
+          (loop for k of-type fixnum from (1- index) downto lo-chk
+                unless (in-lead-p (sb-sys:sap-ref-8 sap k))
+                  return k
+                finally (return -1)))))
+
+  (defun %lead-drop-lanes-form ()
+    "Forget the lanes of MASK that cannot be preceded by a long enough run after
+the failure at FAIL-K."
+    '(let* ((next-min (+ fail-k 1 lead-min))
+            (next-lane (- next-min i)))
+      (declare (type fixnum next-min next-lane))
+      (cond
+        ((>= next-lane 8)
+         (when (> next-min next-i)
+           (setf next-i next-min))
+         (return))
+        (t
+         (setf mask
+               (logandc2
+                mask
+                (1- (the (unsigned-byte 64)
+                         (ash 1 (the (integer 8 56)
+                                     (ash next-lane 3)))))))))))
+
+  (defun %lead-check-lane-form (fn-name)
+    "Verify the run before the lowest lane in MASK, and return its position if
+it holds."
+    `(let* ((bit (the (mod 64) (ftzcnt mask)))
+            (lane (ash bit -3))
+            (index (+ i lane))
+            (lo-need (the fixnum (- index lead-min)))
+            (lo-chk (if (and (<= ok-lo lo-need) (< lo-need ok-hi))
+                        ok-hi
+                        lo-need))
+            (fail-k ,(%lead-fail-position-form)))
+       (declare (type (mod 64) bit)
+                (type (integer 0 7) lane)
+                (type fixnum index lo-need lo-chk fail-k))
+       (when (< fail-k 0)
+         (return-from ,fn-name index))
+       (setf ok-lo (the fixnum (1+ fail-k))
+             ok-hi index)
+       ,(%lead-drop-lanes-form)))
 
   (defun %lead-swar-byte-fallback (fn-name)
     "SWAR byte-search + 8-byte cached-table verification with overlap watermark
@@ -2600,7 +2614,8 @@ for arbitrary :pos-lut sets."
            (fold-v (%broadcast-8/tier :swar fold-bit))
            (cs-tbl (when (and cr (eq (cr-kind cr) :pos-lut))
                      (%ascii-lut-u8-table
-                      (the (simple-array (unsigned-byte 8) (128)) (cr-lut-wide cr))
+                      (the (simple-array (unsigned-byte 8) (128))
+                           (cr-lut-wide cr))
                       nil)))
            (ok-lo 0)
            (ok-hi 0))
@@ -2608,50 +2623,15 @@ for arbitrary :pos-lut sets."
                 (type (or null (simple-array (unsigned-byte 8) (256))) cs-tbl)
                 (type fixnum ok-lo ok-hi))
        (loop while (<= (+ i 8) end)
-             do (let ((mask (%mask-8=/tier :swar
-                                           (logior (sb-sys:sap-ref-64 sap i) fold-v)
-                                           target))
+             do (let ((mask (%mask-8=/tier
+                             :swar
+                             (logior (sb-sys:sap-ref-64 sap i) fold-v)
+                             target))
                       (next-i (+ i 8)))
                   (declare (type (unsigned-byte 64) mask)
                            (type fixnum next-i))
                   (loop while (plusp mask)
-                        do (let* ((bit (the (mod 64) (ftzcnt mask)))
-                                  (lane (ash bit -3))
-                                  (index (+ i lane))
-                                  (lo-need (the fixnum (- index lead-min)))
-                                  (lo-chk (if (and (<= ok-lo lo-need) (< lo-need ok-hi))
-                                              ok-hi
-                                              lo-need))
-                                  (fail-k (if (>= lo-chk index)
-                                              -1
-                                              (if cs-tbl
-                                                  (%swar-verify-cs-tbl sap lo-chk index cs-tbl)
-                                                  (loop for k of-type fixnum from (1- index) downto lo-chk
-                                                        unless (in-lead-p (sb-sys:sap-ref-8 sap k))
-                                                          return k
-                                                        finally (return -1))))))
-                             (declare (type (mod 64) bit)
-                                      (type (integer 0 7) lane)
-                                      (type fixnum index lo-need lo-chk fail-k))
-                             (when (< fail-k 0)
-                               (return-from ,fn-name index))
-                             (setf ok-lo (the fixnum (1+ fail-k))
-                                   ok-hi index)
-                             (let* ((next-min (+ fail-k 1 lead-min))
-                                    (next-lane (- next-min i)))
-                               (declare (type fixnum next-min next-lane))
-                               (cond
-                                 ((>= next-lane 8)
-                                  (when (> next-min next-i)
-                                    (setf next-i next-min))
-                                  (return))
-                                 (t
-                                  (setf mask
-                                        (logandc2
-                                         mask
-                                         (1- (the (unsigned-byte 64)
-                                                  (ash 1 (the (integer 8 56)
-                                                              (ash next-lane 3))))))))))))
+                        do ,(%lead-check-lane-form fn-name))
                   (setf i next-i)))))
 
   (defun %lead-tier-vector-dispatch (tier fn-name)
@@ -2682,78 +2662,105 @@ for arbitrary :pos-lut sets."
            ,(%lead-swar-byte-fallback fn-name))))
       (:scalar nil))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %lead-in-set-definition ()
+    "The local function that says whether a byte is in the leading set."
+    '(in-lead-p (b)
+      (declare (type (unsigned-byte 8) b))
+      (and (< b 128)
+       (let* ((sel (ldb (byte 64 0)
+                    (- (the (integer 0 1) (ash b -6)))))
+              (word (logxor lo (logand lo-xor-hi sel))))
+         (declare (type (unsigned-byte 64) sel word))
+         (logbitp (logand b 63) word)))))
+
+  (defun %lead-verify-definition ()
+    "The local function that returns the last byte before INDEX that is not in
+the leading set, or -1."
+    '(verify-lead (index)
+      (declare (type fixnum index))
+      (loop for k of-type fixnum from (1- index)
+              downto (the fixnum (- index lead-min))
+            unless (in-lead-p (sb-sys:sap-ref-8 sap k))
+              return k
+            finally (return -1))))
+
+  (defun %lead-counting-tail (fn-name)
+    "Finish byte by byte, going on with the run that a vector pass counted."
+    `(loop while (< i end)
+           do (let ((b (sb-sys:sap-ref-8 sap i)))
+                (declare (type (unsigned-byte 8) b))
+                (when (and (= (logior b fold-bit) byte)
+                           (>= run-len lead-min))
+                  (return-from ,fn-name i))
+                (if (in-lead-p b)
+                    (incf run-len)
+                    (setf run-len 0)))
+              (incf i)))
+
+  (defun %lead-skipping-tail (fn-name)
+    "Finish by looking for the byte and checking backwards, skipping past what
+failed."
+    `(loop while (< i end)
+           do (if (= (logior (sb-sys:sap-ref-8 sap i) fold-bit) byte)
+                  (let ((fail-k (verify-lead i)))
+                    (declare (type fixnum fail-k))
+                    (when (< fail-k 0)
+                      (return-from ,fn-name i))
+                    (setf i (+ fail-k 1 lead-min)))
+                  (incf i))))
+
+  (defun %lead-search-body (tier fn-name)
+    "The vector pass of TIER and then the scalar tail, within the local
+functions that they use."
+    `(flet (,(%lead-in-set-definition))
+       (declare (inline in-lead-p))
+       (flet (,(%lead-verify-definition))
+         (declare (inline verify-lead)
+                  (ignorable #'verify-lead))
+         ,(%lead-tier-vector-dispatch tier fn-name)
+         ;; Scalar tail: reuse RUN-LEN when set by a vector pass,
+         ;; else use skip-ahead verification for fast :scalar.
+         (if (>= run-len 0)
+             ,(%lead-counting-tail fn-name)
+             ,(%lead-skipping-tail fn-name))
+         -1)))
+
+  (defun %lead-byte-definition (tier)
+    "The ftype declaration and definition of the lead byte search for TIER."
+    (let ((fn-name (%tier-fn-name 'simd-find-lead-byte-sap-forward tier)))
+      `(progn
+         (declaim (ftype (function (sb-sys:system-area-pointer
+                                    fixnum fixnum (unsigned-byte 8)
+                                    t fixnum re-prefilter)
+                                   (values fixnum &optional))
+                         ,fn-name))
+         (defun ,fn-name (sap start end byte case-fold lead-min pf)
+           (declare (type sb-sys:system-area-pointer sap)
+                    (type fixnum start end lead-min)
+                    (type (unsigned-byte 8) byte)
+                    (type re-prefilter pf)
+                    (optimize (speed 3) (safety 0) (debug 0)))
+           (when (>= start end)
+             (return-from ,fn-name -1))
+           (let* ((lo (pf-lead-lo pf))
+                  (hi (pf-lead-hi pf))
+                  (lo-xor-hi (logxor lo hi))
+                  (cr (pf-lead-cr pf))
+                  (fold-bit (if (and case-fold (<= 97 byte 122)) 32 0))
+                  (run-len -1)
+                  (i start))
+             (declare (type (unsigned-byte 64) lo hi lo-xor-hi)
+                      (type (or null charset-run) cr)
+                      (type (unsigned-byte 8) fold-bit)
+                      (type fixnum run-len i)
+                      (ignorable cr run-len))
+             ,(%lead-search-body tier fn-name)))))))
+
 (defmacro %define-lead-byte-tiers ()
   `(progn
      ,@(loop for tier in (compiled-tiers)
-             for fn-name = (%tier-fn-name 'simd-find-lead-byte-sap-forward tier)
-             collect
-             `(progn
-                (declaim (ftype (function (sb-sys:system-area-pointer
-                                           fixnum fixnum (unsigned-byte 8)
-                                           t fixnum re-prefilter)
-                                          (values fixnum &optional))
-                                ,fn-name))
-                (defun ,fn-name (sap start end byte case-fold lead-min pf)
-                  (declare (type sb-sys:system-area-pointer sap)
-                           (type fixnum start end lead-min)
-                           (type (unsigned-byte 8) byte)
-                           (type re-prefilter pf)
-                           (optimize (speed 3) (safety 0) (debug 0)))
-                  (when (>= start end)
-                    (return-from ,fn-name -1))
-                  (let* ((lo (pf-lead-lo pf))
-                         (hi (pf-lead-hi pf))
-                         (lo-xor-hi (logxor lo hi))
-                         (cr (pf-lead-cr pf))
-                         (fold-bit (if (and case-fold (<= 97 byte 122)) 32 0))
-                         (run-len -1)
-                         (i start))
-                    (declare (type (unsigned-byte 64) lo hi lo-xor-hi)
-                             (type (or null charset-run) cr)
-                             (type (unsigned-byte 8) fold-bit)
-                             (type fixnum run-len i)
-                             (ignorable cr run-len))
-                    (flet ((in-lead-p (b)
-                             (declare (type (unsigned-byte 8) b))
-                             (and (< b 128)
-                                  (let* ((sel (ldb (byte 64 0)
-                                                   (- (the (integer 0 1) (ash b -6)))))
-                                         (word (logxor lo (logand lo-xor-hi sel))))
-                                    (declare (type (unsigned-byte 64) sel word))
-                                    (logbitp (logand b 63) word)))))
-                      (declare (inline in-lead-p))
-                      (flet ((verify-lead (index)
-                               (declare (type fixnum index))
-                               (loop for k of-type fixnum from (1- index)
-                                       downto (the fixnum (- index lead-min))
-                                     unless (in-lead-p (sb-sys:sap-ref-8 sap k))
-                                       return k
-                                     finally (return -1))))
-                        (declare (inline verify-lead)
-                                 (ignorable #'verify-lead))
-                        ,(%lead-tier-vector-dispatch tier fn-name)
-                        ;; Scalar tail: reuse RUN-LEN when set by a vector pass,
-                        ;; else use skip-ahead verification for fast :scalar.
-                        (if (>= run-len 0)
-                            (loop while (< i end)
-                                  do (let ((b (sb-sys:sap-ref-8 sap i)))
-                                       (declare (type (unsigned-byte 8) b))
-                                       (when (and (= (logior b fold-bit) byte)
-                                                  (>= run-len lead-min))
-                                         (return-from ,fn-name i))
-                                       (if (in-lead-p b)
-                                           (incf run-len)
-                                           (setf run-len 0)))
-                                     (incf i))
-                            (loop while (< i end)
-                                  do (if (= (logior (sb-sys:sap-ref-8 sap i) fold-bit) byte)
-                                         (let ((fail-k (verify-lead i)))
-                                           (declare (type fixnum fail-k))
-                                           (when (< fail-k 0)
-                                             (return-from ,fn-name i))
-                                           (setf i (+ fail-k 1 lead-min)))
-                                         (incf i))))
-                        -1))))))))
+             collect (%lead-byte-definition tier))))
 
 (%define-lead-byte-tiers)
 
