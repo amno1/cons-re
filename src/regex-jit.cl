@@ -699,7 +699,8 @@ Leave the match to the interpreter where the bits do not decide the byte."
   (defun emit-save-reg-undo (xb regnum labels)
     "Save the old value of the register REGNUM on the stack, so that going back
 to a choice can restore it.  Nothing is saved if there is no choice on the
-stack, which is when rsp is not below rbx."
+stack, which is when rsp is not below rbx, or if the newest frame is a save of
+the same register, whose older values are all that going back needs."
     (declare (type x64-buf xb)
              (type (unsigned-byte 24) regnum)
              (type hash-table labels))
@@ -708,6 +709,10 @@ stack, which is when rsp is not below rbx."
       ;; cmp rsp, rbx ; jae skip
       (xb-bytes* xb #x48 #x39 #xdc)
       (xb-jcc32 xb #x83 skip)
+      ;; cmp qword [rsp], tag ; je skip
+      (xb-bytes* xb #x48 #x81 #x3c #x24)
+      (xb-u32 xb (logior (ash slot 2) 1))
+      (xb-jcc32 xb #x84 skip)
       (emit-stack-check xb)
       ;; mov r10, [r9 + 8*slot] ; mov r11, [r9 + 8*slot + 8]
       (xb-bytes* xb #x4d #x8b #x91) (xb-u32 xb (* 8 slot))

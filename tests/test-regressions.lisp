@@ -238,5 +238,19 @@ number of lines."
            (error (condition) (princ-to-string condition)))
          "Stack overflow in regexp matcher"))
 
+;; A long run needs no more stack than a short one, also with a choice left
+;; from before it.
+(let* ((regexp (let ((cons-re::*regex-jit-enabled* nil))
+                 (compile-regexp "\"([^\"\\\\]|\\\\.)*\\\\?\"" :dialect :ere)))
+       (run (make-string 100000 :initial-element #\a))
+       (text (octets (format nil "\"\\\"~a" run)))
+       (end (length text))
+       (registers (make-regexp-registers regexp))
+       (cons-re::*vm-stack-limit* 4096))
+  (check "long run"
+         (handler-case (match-ub8 regexp text 0 0 end end registers)
+           (error (condition) (princ-to-string condition)))
+         3))
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))

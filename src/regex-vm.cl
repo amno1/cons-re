@@ -352,7 +352,11 @@ edges of the text that ^ and $ see, and nothing is read at or after STOP."
     "Keep the group NUMBER, to get it back if there is a choice to go to."
     '(save-register (number)
       (declare (type fixnum number))
-      (when (>= choice 0)
+      ;; A save of the same group on top of the stack has older values, which
+      ;; are all that backtracking needs.
+      (when (and (>= choice 0)
+                 (not (and (= (aref stack (- sp 1)) +vm-frame-register+)
+                           (= (aref stack (- sp 2)) number))))
         (reserve 4)
         (setf (aref stack sp) (aref registers (* 2 number))
               (aref stack (+ sp 1)) (aref registers (1+ (* 2 number)))
