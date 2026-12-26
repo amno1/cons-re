@@ -226,5 +226,17 @@ number of lines."
                           wide1 min-len case-fold)
                          (first-place literals text start stop case-fold)))))))))))
 
+;; A line too long for the stack of choices is an error, not a full heap.
+(let* ((regexp (compile-regexp "(a|aa)*c" :dialect :ere))
+       (run (make-string 10000 :initial-element #\a))
+       (text (octets (format nil "~ac" run)))
+       (end (length text))
+       (registers (make-regexp-registers regexp))
+       (cons-re::*vm-stack-limit* 4096))
+  (check "stack limit"
+         (handler-case (match-ub8 regexp text 0 0 end end registers)
+           (error (condition) (princ-to-string condition)))
+         "Stack overflow in regexp matcher"))
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))

@@ -56,8 +56,12 @@
 
 ;; The stack of choices starts with this many cells, on the real stack.
 (defconstant +vm-stack-size+ 256)
-;; It doubles when it is full, but past this many cells it is an error.
-(defconstant +vm-stack-limit+ (ash 1 24))
+;; It doubles when it is full, but never past the number of cells that
+;; VM-STACK-LIMIT gives.
+(defvar *vm-stack-limit* (ash 1 25)
+  "The most cells that the stack of choices of a match may have.  A cell is 8
+bytes.  A small heap lowers the limit further.")
+
 ;; The counters are on the real stack if there are no more than this many of
 ;; them, else in a vector that is allocated.  The registers of the best match
 ;; of a POSIX search are the same, with the second number.
@@ -221,6 +225,32 @@ that is not UTF-8."
 (defvar *kept-memo* nil
   "A cons of the bit vector of a search and the last bit set in it, or nil.")
 
+(defun vm-stack-limit ()
+  "Return the most cells that the stack of choices may grow to, which keeps it
+within a quarter of the heap."
+  (min (the fixnum *vm-stack-limit*)
+       (floor (sb-ext:dynamic-space-size) 32)))
+
+(defun grown-stack (stack used)
+  "Return a stack with more room than STACK that begins with its first USED
+cells.  It is an error if STACK may not grow."
+  (declare (type fixnum-vector stack)
+           (type fixnum used))
+  (when (> (* 2 (length stack)) (vm-stack-limit))
+    (error "Stack overflow in regexp matcher"))
+  (let* ((kept *kept-stack*)
+         ;; The first stack that is kept is empty, and not of fixnums.
+         (bigger (if (and kept (> (length (the simple-array (car kept)))
+                                  (length stack)))
+                     (car kept)
+                     (make-array (* 2 (length stack))
+                                 :element-type 'fixnum
+                                 :initial-element 0))))
+    (declare (type fixnum-vector bigger))
+    (when kept
+      (setf (car kept) bigger))
+    (replace bigger stack :end2 used)))
+
 (defun fresh-memo ()
   "Return a bit vector with no choice in it, that of the search if it has one."
   (let ((kept *kept-memo*))
@@ -304,21 +334,7 @@ edges of the text that ^ and $ see, and nothing is read at or after STOP."
     '(reserve (size)
       (declare (type fixnum size))
       (when (> (+ sp size) (length stack))
-        (when (> (length stack) +vm-stack-limit+)
-          (error "Stack overflow in regexp matcher"))
-        (let* ((kept *kept-stack*)
-               (bigger
-                 (if (and kept (> (length (the fixnum-vector (car kept)))
-                                  (length stack)))
-                     (car kept)
-                     (make-array (* 2 (length stack))
-                                 :element-type 'fixnum
-                                 :initial-element 0))))
-          (declare (type fixnum-vector bigger))
-          (when kept
-            (setf (car kept) bigger))
-          (replace bigger stack :end2 sp)
-          (setf stack bigger)))))
+        (setf stack (grown-stack stack sp)))))
 
   (defun %vm-push-choice-function ()
     "Leave the instruction at ADDRESS as a choice to be run from POSITION."
