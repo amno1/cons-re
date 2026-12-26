@@ -957,7 +957,11 @@ which does not try a choice twice.")
     ;; the instruction of the run that a failure may skip past, or nil
     (skip-pc nil)
     ;; where a failure jumps to
-    (fail :fail))
+    (fail :fail)
+    ;; the guards of the instructions, see %CHOICE-GUARD
+    (guards (vector) :type simple-vector)
+    ;; a label and a guard for each table still to be emitted
+    (tables '() :type list))
 
   (defun %jit-backref-p (ops)
     "True if one of the instructions OPS is a back-reference."
@@ -1001,6 +1005,7 @@ if HAS-BT."
       (make-jit-code
        :ops ops
        :consts consts
+       :guards (re-guards regexp)
        :delim (re-line-delim regexp)
        :multiline (re-multiline regexp)
        :case-fold case-fold
@@ -1177,6 +1182,33 @@ the delimiter."
   ;; position, and a zero that marks it as a choice.  The undo frames of
   ;; registers and counters have the same size, with other marks in the last
   ;; word.
+  (defun %jit-emit-guard (j guard no-choice)
+    "Emit a jump to the label NO-CHOICE if the byte at the position is not one
+that the table GUARD has, or if there is none."
+    (declare (type jit-code j)
+             (type (simple-array (unsigned-byte 8) (256)) guard)
+             (type symbol no-choice))
+    (let ((xb (jc-xb j))
+          (table (gensym "GUARD")))
+      (push (cons table guard) (jc-tables j))
+      (emit-check-avail xb 1 no-choice)
+      ;; movzx eax, byte [rdi+rsi]
+      (xb-bytes* xb #x0f #xb6 #x04 #x37)
+      (xb-lea-r10-rip xb table)
+      ;; cmp byte [r10+rax], 0 ; je no-choice
+      (xb-bytes* xb #x41 #x80 #x3c #x02 #x00)
+      (xb-jcc32 xb #x84 no-choice)))
+
+  (defun %jit-emit-tables (j)
+    "Emit the guard tables that the code of J reads, each at its label."
+    (declare (type jit-code j))
+    (loop with xb = (jc-xb j)
+          for (label . guard) in (jc-tables j)
+          do (setf (gethash label (jc-labels j)) (xb-pos xb))
+             (loop for byte across (the (simple-array (unsigned-byte 8) (*))
+                                        guard)
+                   do (xb-u8 xb byte))))
+
   (defun %jit-emit-choice (j pc a)
     "Emit the instruction at PC that goes on, and leaves a choice to go on at
 A instructions after it."
@@ -1186,15 +1218,21 @@ A instructions after it."
     (let ((xb (jc-xb j))
           (byte (%jit-needed-byte (jc-ops j) (jc-consts j) (+ pc a)
                                   (jc-case-fold j)))
+          (guard (svref (jc-guards j) pc))
           (no-choice (gensym "NOCHOICE")))
       ;; no choice is kept that would fail at once
-      (when byte
-        ;; cmp rsi, rcx ; jge no-choice
-        (xb-bytes* xb #x48 #x39 #xce)
-        (xb-jcc32 xb #x8d no-choice)
-        ;; cmp byte [rdi + rsi], byte ; jne no-choice
-        (xb-bytes* xb #x80 #x3c #x37 byte)
-        (xb-jcc32 xb #x85 no-choice))
+      (cond
+        ;; One byte takes a single comparison.
+        (byte
+         ;; cmp rsi, rcx ; jge no-choice
+         (xb-bytes* xb #x48 #x39 #xce)
+         (xb-jcc32 xb #x8d no-choice)
+         ;; cmp byte [rdi + rsi], byte ; jne no-choice
+         (xb-bytes* xb #x80 #x3c #x37 byte)
+         (xb-jcc32 xb #x85 no-choice))
+        ;; A table that lets most bytes through costs more than it saves.
+        ((and guard (<= (count 1 guard :end 128) 64))
+         (%jit-emit-guard j guard no-choice)))
       (emit-stack-check xb)
       ;; lea r10, [rip + target] ; push r10 ; push rsi ; push 0
       (xb-lea-r10-rip xb (+ pc a))
@@ -1533,6 +1571,7 @@ the string can start there."
             (if has-bt
                 (%jit-emit-fail-backtracking j)
                 (%jit-emit-fail-plain j))
+            (%jit-emit-tables j)
             (xb-patch (jc-xb j) (jc-labels j))
             (%jit-install regexp (jc-xb j) entry skip-length)))))))
 
