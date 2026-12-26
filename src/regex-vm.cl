@@ -732,6 +732,15 @@ ends, or -1 if it does not match."
             ;; if it has run the most, or if the last round read nothing.
             ;; Else it may do either: go into the body, and leave the exit
             ;; as a choice.
+            ;; Whether the choice of the instruction at PC would fail at
+            ;; once, as its guard does not have the byte at POS.
+            (ruled-out-p ()
+              (let ((guard (svref (re-guards regexp) pc)))
+                (declare (type (or null (simple-array (unsigned-byte 8) (256)))
+                               guard))
+                (and guard
+                     (or (>= pos stop)
+                         (zerop (aref guard (byte-at pos)))))))
             (counter-loop-target (number)
               (declare (type fixnum number))
               (let ((count (aref counters number))
@@ -918,9 +927,10 @@ not help."
       ;; OPERAND after this one as a choice.  This is how an
       ;; alternative or a ? is run.
       (on-failure-jump
-       (when (and memo (triedp))
-         (go fail))
-       (push-choice pc pos)
+       (unless (ruled-out-p)
+         (when (and memo (triedp))
+           (go fail))
+         (push-choice pc pos))
        (incf pc))
       ;; The same, for the start of a loop whose body may read
       ;; nothing.  If this instruction already made a choice at this

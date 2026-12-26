@@ -34,7 +34,8 @@
   (a 0 :type fixnum)
   (b 0 :type fixnum)
   (c 0 :type fixnum)
-  target)
+  target
+  (guard nil :type (or null (simple-array (unsigned-byte 8) (256)))))
 
 (declaim (inline re-label))
 (defstruct (re-label (:conc-name label-)
@@ -720,6 +721,114 @@ the ASCII-SET SET."
             (insn-op body) :deleted
             (insn-op jump) :deleted))))
 
+;;; Choices that the next byte rules out
+;;;
+;;; An on-failure-jump leaves a choice to go on at its target.  Where every way
+;;; on from the target begins by reading a byte, a choice made when the next
+;;; byte is none of those would fail at once, so the matcher does not make it.
+;;; The guard of the instruction is a table with a 1 for each byte that the
+;;; way may begin with.
+
+(defconstant +re-guard-limit+ 1000
+  "A longer program gets no guards, as finding them takes time that grows with
+the square of its length.")
+
+(defvar *regex-guards-enabled* t
+  "When nil, no regexp gets guards, so that every choice is made.")
+
+(defun %add-bytes (table predicate)
+  "Put a 1 in TABLE for each ASCII byte that PREDICATE is true of, and for each
+byte that is not ASCII.  Return true."
+  (declare (type (simple-array (unsigned-byte 8) (256)) table)
+           (type function predicate))
+  (dotimes (byte 256 t)
+    (when (or (>= byte 128) (funcall predicate byte))
+      (setf (aref table byte) 1))))
+
+(defun %add-literal-bytes (table literal case-fold utf8)
+  "Put a 1 in TABLE for each byte that a match of the string LITERAL may begin
+with.  Return false if they are not known."
+  (declare (type (simple-array (unsigned-byte 8) (256)) table)
+           (type ub8-vector literal))
+  (cond ((zerop (length literal)) nil)
+        ((not case-fold) (setf (aref table (aref literal 0)) 1))
+        ;; The literal is in lower case here.
+        ((< (aref literal 0) 128)
+         (%add-bytes table (lambda (byte)
+                             (= (fold-code byte t utf8) (aref literal 0)))))
+        (t nil)))
+
+(defun %add-first-bytes (table insn consts case-fold utf8)
+  "Put a 1 in TABLE for each byte that the instruction INSN may read first.
+Return false if it is not one that has to read, or the bytes are not known."
+  (declare (type (simple-array (unsigned-byte 8) (256)) table)
+           (type insn insn)
+           (type adjustable-vector consts))
+  (let ((op (insn-op insn))
+        (a (insn-a insn)))
+    (flet ((in-set (byte)
+             (eq (charset-member (const-at consts a)
+                                 (fold-code byte case-fold utf8) utf8)
+                 :yes))
+           (in-class (byte)
+             (if (eql a +sword+)
+                 (word-code-p byte nil)
+                 (space-code-p byte nil))))
+      (cond ((eql op +re-exactn+)
+             (%add-literal-bytes table (const-at consts a) case-fold utf8))
+            ((eql op +re-charset+)
+             (%add-bytes table #'in-set))
+            ((eql op +re-syntaxspec+)
+             (%add-bytes table #'in-class))
+            ((eql op +re-notsyntaxspec+)
+             (%add-bytes table (lambda (byte) (not (in-class byte)))))))))
+
+(defun %next-insns (insns index)
+  "The indices of the instructions that may run after the one at INDEX, which
+reads nothing.  An assertion is passed as if it held."
+  (declare (type simple-vector insns)
+           (type fixnum index))
+  (let* ((insn (aref insns index))
+         (op (insn-op insn)))
+    (cond ((jump-back-op-p op) (list (insn-target-pos insn)))
+          ((fork-op-p op) (list (1+ index) (insn-target-pos insn)))
+          (t (list (1+ index))))))
+
+(defun %choice-guard (insns start consts case-fold utf8)
+  "Return the guard for going on at the instruction START, or nil if that way
+may read nothing, or may begin with any byte."
+  (declare (type simple-vector insns)
+           (type fixnum start)
+           (type adjustable-vector consts))
+  (loop with table = (make-array 256 :element-type '(unsigned-byte 8)
+                                     :initial-element 0)
+        with seen = (make-array (length insns) :element-type 'bit
+                                               :initial-element 0)
+        with todo = (list start)
+        while todo
+        do (let* ((index (pop todo))
+                  (insn (aref insns index)))
+             (cond ((= (sbit seen index) 1))
+                   ((not (or (consuming-op-p (insn-op insn))
+                             (eql (insn-op insn) +re-duplicate+)))
+                    (setf todo (nconc (%next-insns insns index) todo)))
+                   ((not (%add-first-bytes table insn consts case-fold utf8))
+                    (return nil)))
+             (setf (sbit seen index) 1))
+        ;; A table with no 0 rules nothing out.
+        finally (return (and (find 0 table) table))))
+
+(defun guard-choices (insns consts case-fold utf8)
+  "Give each on-failure-jump of INSNS its guard, if it can have one."
+  (declare (type simple-vector insns)
+           (type adjustable-vector consts))
+  (when (and *regex-guards-enabled* (<= (length insns) +re-guard-limit+))
+    (loop for insn across insns
+          when (eql (insn-op insn) +re-on-failure-jump+)
+            do (setf (insn-guard insn)
+                     (%choice-guard insns (insn-target-pos insn)
+                                    consts case-fold utf8)))))
+
 (defun resolve-smart-loops (insns consts smart case-fold utf8
                              &optional multiline (delim 10))
   (declare (type simple-vector insns)
@@ -727,6 +836,8 @@ the ASCII-SET SET."
            (type list smart))
   (dolist (index smart)
     (decide-smart-loop insns index consts multiline delim))
+  ;; This has to come before the simple loops become skip instructions.
+  (guard-choices insns consts case-fold utf8)
   (dolist (index smart)
     (when (eq (op-at insns index) :ofks)
       (make-skip-loop insns index consts case-fold utf8))))
@@ -796,6 +907,19 @@ the ASCII-SET SET."
     (dotimes (i (length insns) words)
       (unless (eq (op-at insns i) :deleted)
         (write-insn (aref insns i) words (aref addresses i) addresses)))))
+
+(defun assemble-guards (insns)
+  "Return a vector with the guard of each instruction of INSNS where the words
+of the instruction begin, and nil elsewhere."
+  (declare (type simple-vector insns))
+  (loop with addresses of-type fixnum-vector = (instruction-addresses insns)
+        with guards = (make-array (aref addresses (length insns))
+                                  :initial-element nil)
+        for insn across insns
+        for at across addresses
+        when (insn-guard insn)
+          do (setf (svref guards at) (insn-guard insn))
+        finally (return guards)))
 
 ;;; The leading repetition
 ;;;
@@ -897,6 +1021,7 @@ longest match; LONGEST asks for the longest match alone."
                        :line-delim line-delim
                        :multiline multiline
                        :ops (assemble-code insns)
+                       :guards (assemble-guards insns)
                        :consts (coerce consts 'simple-vector)
                        :group-count group-count
                        :counter-count counters

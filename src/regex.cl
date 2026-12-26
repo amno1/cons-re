@@ -503,6 +503,8 @@ and HI for the others."
   (multiline nil :type boolean)
   (ops (make-array 0 :element-type '(unsigned-byte 32))
    :type u32-vector)
+  ;; for each word of OPS, nil or the bytes that let its choice be made
+  (guards (vector) :type simple-vector)
   ;; UB8-VECTORs for `exactn', `re-charset's for `charset'/`skip-charset'
   (consts (vector) :type simple-vector)
   (group-count 0 :type fixnum)
