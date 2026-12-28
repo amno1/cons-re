@@ -91,13 +91,17 @@
 (pushnew '%reset-simd-tier sb-ext:*init-hooks*)
 
 (defun %cpu-has-p (set)
-  ;; The SIMD packages may not exist, so the functions are found by name
-  ;; at run time, which is a full call the compiler cannot see through.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (and (find-package "SB-SIMD-INTERNALS")
-       (funcall (intern "INSTRUCTION-SET-AVAILABLE-P" "SB-SIMD-INTERNALS")
-                (funcall (intern "FIND-INSTRUCTION-SET" "SB-SIMD-INTERNALS")
-                         set))))
+  "True if the CPU and the system support the instruction SET, which is :AVX2
+or :AVX512BW."
+  ;; The runtime has these flags ready.  Asking SB-SIMD goes through a generic
+  ;; function, which CLOS sets up again on every run of a program.  Only an
+  ;; SBCL with the AVX-512 operations has the AVX-512 flag.
+  (case set
+    #+x86-64
+    (:avx2 (plusp (sb-alien:extern-alien "avx2_supported" sb-alien:int)))
+    #+cons-re-avx512bw
+    (:avx512bw
+     (plusp (sb-alien:extern-alien "avx512bw_supported" sb-alien:int)))))
 
 (defun detect-simd-tier ()
   (let ((off (sb-ext:posix-getenv "CONS_RE_NO_SIMD"))
