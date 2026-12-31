@@ -39,6 +39,14 @@
   `(let ((*simd-tier* ,tier))
      ,@body))
 
+(defun all-positions (sap start end byte)
+  "Return the list of the offsets that SIMD-FIND-ALL-U8-SAP writes."
+  (let ((positions (make-array (max 0 (- end start))
+                               :element-type '(unsigned-byte 32))))
+    (coerce (subseq positions 0 (simd-find-all-u8-sap sap start end byte
+                                                      positions))
+            'list)))
+
 (defun check-find-kernels (tiers)
   (let ((lens (append (loop for n from 0 to 140 collect n)
                       '(255 256 257 511 512 513))))
@@ -109,6 +117,11 @@
                       (check (list 'nth tier len start target-k)
                              (with-tier tier (multiple-value-list (simd-find-nth-u8-sap-forward sap start end 10 target-k)))
                              wn))))
+                (let ((wp (with-tier :scalar (all-positions sap start end 10))))
+                  (dolist (tier tiers)
+                    (check (list 'all tier len start)
+                           (with-tier tier (all-positions sap start end 10))
+                           wp)))
                 (let ((we (with-tier :scalar (multiple-value-list (simd-count-empty-lines-sap sap start end 10)))))
                   (dolist (tier tiers)
                     (check (list 'empty-lines tier len start)

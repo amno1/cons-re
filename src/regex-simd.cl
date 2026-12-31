@@ -1821,6 +1821,70 @@ and how many are left to find."
                           (type fixnum start end target-count)
                           (type (unsigned-byte 8) byte))))
 
+;; Every match of a byte, not only the next one, so that a caller that goes
+;; through short lines makes one call for many of them.
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %find-all-vectors-form (tier)
+    "The code that records the matches in one vector at a time."
+    (let ((width (tier-width tier))
+          (shift (tier-lane-shift tier)))
+      (declare (type (integer 0 64) width))
+      (when (plusp width)
+        `(loop with target = (%broadcast-8/tier ,tier byte)
+               while (<= (+ i ,width) end)
+               do (loop for m of-type (unsigned-byte 64)
+                          = (%mask-8=/tier ,tier
+                                           (%load-8/tier ,tier sap i)
+                                           target)
+                            then (logand m (1- m))
+                        until (zerop m)
+                        do (setf (aref positions count)
+                                 (+ (- i start)
+                                    (ash (the (mod 64) (ftzcnt m)) ,(- shift))))
+                           (incf count))
+                  (incf i ,width))))))
+
+(defmacro %define-find-all-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for fn-name = (%tier-fn-name 'simd-find-all-u8-sap tier)
+             collect
+             `(defun ,fn-name (sap start end byte positions)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start)
+                         (type fixnum end)
+                         (type (unsigned-byte 8) byte)
+                         (type (simple-array (unsigned-byte 32) (*)) positions)
+                         (optimize (speed 3) (safety 0) (debug 0)))
+                (unless (<= (- end start) (length positions))
+                  (error "POSITIONS is too short for the range."))
+                (let ((i start)
+                      (count 0))
+                  (declare (type fixnum i)
+                           (type fixnum count))
+                  ,(%find-all-vectors-form tier)
+                  (loop while (< i end)
+                        do (when (= (sb-sys:sap-ref-8 sap i) byte)
+                             (setf (aref positions count) (- i start))
+                             (incf count))
+                           (incf i))
+                  count)))))
+
+(%define-find-all-tiers)
+
+(define-tiered-dispatch simd-find-all-u8-sap (sap start end byte positions)
+  :doc "Write where each BYTE is in SAP[START..END) to POSITIONS.
+
+The offsets are counted from START and are written in order.  POSITIONS has to
+be at least as long as the range.  Returns how many were written."
+  :declarations ((declare (type sb-sys:system-area-pointer sap)
+                          (type fixnum start)
+                          (type fixnum end)
+                          (type (unsigned-byte 8) byte)
+                          (type (simple-array (unsigned-byte 32) (*))
+                                positions))))
+
 ;; The vector part of the copy is written by the functions below, when the
 ;; copy is compiled.  PACKAGE-NAME is the package of the vectors, which is
 ;; there only if the build has them.  A vector of the bytes is compared with

@@ -197,6 +197,7 @@
    #:simd-find-literal-sap-forward
    #:simd-find-pf-literal-sap-forward
    #:simd-find-nth-u8-sap-forward
+   #:simd-find-all-u8-sap
    #:simd-find-u8-sap-backward
    #:simd-find-u8-sap-forward
    #:simd-count-empty-lines-sap
