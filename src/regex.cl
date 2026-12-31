@@ -495,7 +495,7 @@ and HI for the others."
 (defstruct (compiled-regexp (:conc-name re-)
                             (:copier nil))
   (pattern "" :type string)
-  (dialect :bre :type (member :bre :ere))
+  (dialect :bre :type (member :bre :ere :emacs))
   (case-fold nil :type boolean)
   (posix nil :type boolean)
   (utf8 t :type boolean)
@@ -547,7 +547,7 @@ and HI for the others."
                                multiline regexp))
                           (:copier nil))
   pattern
-  (dialect :bre :type (member :bre :ere))
+  (dialect :bre :type (member :bre :ere :emacs))
   (case-fold nil :type boolean)
   (posix nil :type boolean)
   (longest nil :type boolean)

@@ -101,7 +101,7 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
   (pattern (make-array 0 :element-type '(unsigned-byte 32)) :type u32-vector)
   (pos 0 :type fixnum)
   (end 0 :type fixnum)
-  (dialect :bre :type (member :bre :ere))
+  (dialect :bre :type (member :bre :ere :emacs))
   (case-fold nil :type boolean)
   (posix nil :type boolean)
   (utf8 t :type boolean)
@@ -112,9 +112,16 @@ RANGES is a list of conses (FIRST . LAST) of character codes."
   (empty nil)
   (open-groups '()))                    ; (REGNUM NODES ALTERNATIVES), innermost first
 
-(declaim (inline rp-ref rp-at-end-p rp-fetch rp-skip rp-ere-p))
+(declaim (inline rp-ref rp-at-end-p rp-fetch rp-skip rp-ere-p rp-emacs-p))
 (defun rp-ere-p (parser)
   (eq (rp-dialect parser) :ere))
+
+;; The :EMACS dialect is what re_compile_pattern reads when no syntax is set,
+;; as tac does.  It is BRE, but + and ? are operators, \+ \? \{ \n \t and
+;; \x are plain characters, [: does not start a class and . does not match a
+;; newline.
+(defun rp-emacs-p (parser)
+  (eq (rp-dialect parser) :emacs))
 
 (defun rp-ref (parser i)
   "Return the character code at index I of the pattern, or 0 outside it."
@@ -378,7 +385,8 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
   (when (rp-at-end-p parser)
     (unmatched-bracket))
   (let* ((item (rp-pos parser))
-         (class-end (class-name-end parser item)))
+         (class-end (and (not (rp-emacs-p parser))
+                         (class-name-end parser item))))
     (if class-end
         (parse-set-class parser set class-end)
         (let ((code (rp-fetch parser)))
@@ -552,20 +560,29 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
     (re-error "Trailing backslash"))
   (let ((code (rp-fetch parser))
         (ere (rp-ere-p parser))
+        (emacs (rp-emacs-p parser))
         (posix (rp-posix parser)))
     (case code
       ;; Escaped characters that are literal in ERE and operators in BRE
       (40 (if ere (rp-literal parser 40) (open-group parser)))            ; (
       (41 (if ere (rp-literal parser 41) (close-group parser)))           ; )
-      (123 (if ere (rp-literal parser 123) (parse-interval parser)))      ; {
+      (123 (if (or ere emacs)                                             ; {
+               (rp-literal parser 123)
+               (parse-interval parser)))
       (124 (if (or ere posix) (rp-literal parser 124) (rp-alternation parser))) ; |
-      (43 (if (or ere posix) (rp-literal parser 43) (parse-postfix parser 43))) ; +
-      (63 (if (or ere posix) (rp-literal parser 63) (parse-postfix parser 63))) ; ?
+      (43 (if (or ere posix emacs)                                        ; +
+              (rp-literal parser 43)
+              (parse-postfix parser 43)))
+      (63 (if (or ere posix emacs)                                        ; ?
+              (rp-literal parser 63)
+              (parse-postfix parser 63)))
       ;; Standard escapes
-      (110 (rp-literal parser 10))                                        ; \n
-      (116 (rp-literal parser 9))                                         ; \t
+      (110 (rp-literal parser (if emacs 110 10)))                         ; \n
+      (116 (rp-literal parser (if emacs 116 9)))                          ; \t
       ;; GNU extensions (disabled under --posix)
-      (120 (if posix (rp-literal parser 120) (parse-hex-escape parser)))  ; \xHH
+      (120 (if (or posix emacs)                                           ; \xHH
+               (rp-literal parser 120)
+               (parse-hex-escape parser)))
       (115 (if posix                                                      ; \s
                (rp-literal parser 115)
                (rp-add parser (list :syntax +swhitespace+))))
@@ -603,22 +620,30 @@ CASE-FOLD, as in GNU, as not every letter has the other case."
 
 ;;; Main parse loop
 
+(defun parse-dot (parser)
+  (declare (type re-parser parser))
+  (rp-add parser
+          (if (rp-emacs-p parser)
+              (list :set (make-re-charset :lo (ash 1 10) :negated t))
+              (list :any))))
+
 (declaim (inline parse-next))
 (defun parse-next (parser)
   (declare (type re-parser parser))
   (let ((code (rp-fetch parser))
-        (ere (rp-ere-p parser)))
+        (ere (rp-ere-p parser))
+        (more (or (rp-ere-p parser) (rp-emacs-p parser))))
     (case code
       (94 (parse-caret parser))                         ; ^
       (36 (parse-dollar parser))                        ; $
       (42 (parse-postfix parser 42))                    ; *
-      (43 (if ere (parse-postfix parser 43) (rp-literal parser 43)))    ; +
-      (63 (if ere (parse-postfix parser 63) (rp-literal parser 63)))    ; ?
+      (43 (if more (parse-postfix parser 43) (rp-literal parser 43)))   ; +
+      (63 (if more (parse-postfix parser 63) (rp-literal parser 63)))   ; ?
       (40 (if ere (open-group parser) (rp-literal parser 40)))          ; (
       (41 (if ere (close-group parser) (rp-literal parser 41)))         ; )
       (124 (if ere (rp-alternation parser) (rp-literal parser 124)))    ; |
       (123 (if ere (parse-interval parser) (rp-literal parser 123)))    ; {
-      (46 (rp-add parser (list :any)))                  ; .
+      (46 (parse-dot parser))                           ; .
       (91 (parse-bracket parser))                       ; [
       (92 (parse-backslash parser))                     ; \
       (t (rp-literal parser code)))))

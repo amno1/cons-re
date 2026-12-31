@@ -252,5 +252,22 @@ number of lines."
            (error (condition) (princ-to-string condition)))
          3))
 
+;; The :EMACS dialect, which tac -r uses.
+(flet ((match (pattern text)
+         (forward pattern text :dialect :emacs))
+       (at (start end)
+         (list start (and start (vector start end)))))
+  (let ((nl (string #\Newline)))
+    (check "emacs +" (match "a+" "xaaay") (at 1 4))
+    (check "emacs \\+" (match "a\\+" "xaaa+y") (at 3 5))
+    (check "emacs ?" (match "ab?c" "xac") (at 1 3))
+    (check "emacs leading +" (match "+x" "a+x") (at 1 3))
+    (check "emacs braces" (match "a\\{2\\}" "xaaa{2}") (at 3 7))
+    (check "emacs [:" (match "[[:digit:]]" "1:]d]") (at 1 3))
+    (check "emacs dot" (match "a.b" (format nil "a~abaXb" nl)) (at 3 6))
+    (check "emacs [^]" (match "a[^x]b" (format nil "a~ab" nl)) (at 0 3))
+    (check "emacs \\n" (match "\\n" (format nil "~an" nl)) (at 1 2))
+    (check "emacs \\x" (match "\\x41" "Ax41") (at 1 4))))
+
 (format t "~d checks, ~d wrong~%" *checks* *wrong*)
 (sb-ext:exit :code (if (zerop *wrong*) 0 1))

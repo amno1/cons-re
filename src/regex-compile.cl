@@ -996,8 +996,8 @@ byte."
                                     (utf8 t) (line-delim 10) multiline
                                     longest)
   "Compile PATTERN (string or UB8-VECTOR) into a COMPILED-REGEXP.
-DIALECT is :BRE (default) or :ERE. POSIX turns the GNU syntax off and takes the
-longest match; LONGEST asks for the longest match alone."
+DIALECT is :BRE (default), :ERE or :EMACS. POSIX turns the GNU syntax off and
+takes the longest match; LONGEST asks for the longest match alone."
   (let* ((case-fold (and case-fold t))
          (posix (and posix t))
          (utf8 (and utf8 t))
